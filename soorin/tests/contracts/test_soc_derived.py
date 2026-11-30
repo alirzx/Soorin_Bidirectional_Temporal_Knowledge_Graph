@@ -48,6 +48,29 @@ class DerivedContractTests(unittest.TestCase):
                 self.assertTrue(all(fact["confidence_category"] == "asserted" and fact["evidence_ids"]
                                     for fact in output["facts"]))
 
+    def test_non_model_provenance_and_legacy_prose_are_minimized(self):
+        output = event(TRIAGE_PROFILE, triage(tier="cached", decision_source="cached",
+                       model_version="unverified-model", rationale="Unrestricted fixture rationale",
+                       findings=["Unrestricted fixture finding"]))
+        facts = {fact["predicate"]: fact["object_value"] for fact in output["facts"]}
+        self.assertEqual(facts["SOC_decision_source"], "cached")
+        self.assertEqual(facts["SOC_tier"], "cached")
+        self.assertNotIn("SOC_model_version", facts)
+        self.assertNotIn("SOC_rationale", facts)
+        self.assertNotIn("SOC_findings", facts)
+        output = event(TRIAGE_PROFILE, triage(tier="llm", decision_source="llm", model_version="fixture-model"))
+        self.assertTrue(any(row["predicate"] == "SOC_model_version" for row in output["facts"]))
+
+    def test_case_parts_require_expected_membership_and_expose_revision_identity(self):
+        with self.assertRaisesRegex(ValueError, "incomplete_case_part"):
+            event(CASE_PROFILE, case(member_alert_ids=[], binding_alert_count=1))
+        with self.assertRaisesRegex(ValueError, "incomplete_case_part"):
+            event(CASE_PROFILE, case(alert_count=65, binding_alert_count=65, part_count=1))
+        output = event(CASE_PROFILE, case(summary="Unrestricted fixture description"))
+        facts = {fact["predicate"]: fact["object_value"] for fact in output["facts"]}
+        self.assertEqual(facts["SOC_case_revision_id"], REVISION)
+        self.assertNotIn("SOC_summary", facts)
+
     def test_scope_unknown_values_and_nonfinite_confidence_are_rejected(self):
         for kwargs in ({"verdict": "likely_tp"}, {"confidence": float("nan")}, {"confidence": True},
                        {"tenant_id": "outside"}):

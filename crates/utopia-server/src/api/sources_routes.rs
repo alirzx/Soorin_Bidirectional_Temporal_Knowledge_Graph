@@ -756,6 +756,12 @@ fn validate_statements_payload(raw: &[u8]) -> Result<(StatementsBody, Option<Str
     Ok((body, Some(content)))
 }
 
+/// Hash the exact normalized content accepted by the Statements source.
+pub(super) fn statements_document_checksum(raw: &[u8]) -> Result<Option<String>, String> {
+    let (_, content) = validate_statements_payload(raw)?;
+    Ok(content.map(|body| super::soc_ingestion::hex_digest(body.as_bytes())))
+}
+
 pub(super) async fn handle_statements_push(
     state: &AppState,
     source: &utopia_core::models::Source,

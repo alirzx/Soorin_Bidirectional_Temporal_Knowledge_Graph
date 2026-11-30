@@ -22,6 +22,8 @@ flowchart LR
   Decision -->|PART_OF_CASE if recorded| Case
 ```
 
-The adapter emits bounded literal facts on the derived entity. The native renderer maps these fields into Statements along with canonical relations and provenance. Case title, description and triage rationale are curated text with conservative filtering. Raw logs, prompts, model responses and operational response proposals are excluded. Search coverage and bitemporal visibility must be verified against the deployed runtime before release.
+The adapter emits bounded literal facts on the derived entity. The native renderer maps these fields into Statements along with canonical relations and provenance. Case titles are bounded and filtered with credential indicators and token-shape checks. The derived profiles omit descriptions, rationale, and findings from Statements and graph storage. Older profile envelopes can still include those fields. Raw logs, prompts, model responses and operational response proposals are excluded. Before a derived receipt binds, native admission checks the exact normalized document checksum and graph readiness. This applies to empty Case tails, whose replacement has no membership edge to check. Receipt status is scoped to one part. Different part documents can become visible independently. SOC records the expected part set and distinguishes bound delivery from a complete graph read.
+
+Source observation time orders revisions and is carried in the Statements document. The recorded_at timestamp on a persisted graph fact represents the graph write. Use both valid time and knowledge time for the pilot. Verify expansion, shrinkage, empty tails, evidence versions, restored historical membership, and scoped hybrid search on a restored or isolated graph before enabling derived Recon.
 
 Run `python3 -m unittest soorin.tests.contracts.test_soc_derived -v` for hermetic adapter qualification.

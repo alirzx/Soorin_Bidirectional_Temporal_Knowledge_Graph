@@ -31,6 +31,13 @@ _CONFIDENTIAL_MARKERS = re.compile(
 )
 
 
+_TOKEN_SHAPE = re.compile(
+    r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|(?:AKIA|ASIA)[A-Z0-9]{16}|"
+    r"(?:sk-|xox[baprs]-)[A-Za-z0-9_-]{20,}|eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\."
+)
+_DECISION_SOURCES = frozenset({"llm", "deterministic", "cached", "memory", "override"})
+
+
 def _uuid(value):
     return str(UUID(value))
 
@@ -38,7 +45,7 @@ def _uuid(value):
 def _clean(value, limit=512):
     if not isinstance(value, str):
         raise ValueError("invalid_derived_text")
-    if _CONFIDENTIAL_MARKERS.search(value):
+    if _CONFIDENTIAL_MARKERS.search(value) or _TOKEN_SHAPE.search(value):
         return None
     return " ".join(value.split())[:limit] or None
 
@@ -107,12 +114,19 @@ def normalize_derived(profile, record, *, tenant_id, source_instance):
         for key in ("agent_id", "confidence_semantics", "model_version"):
             if metadata.get(key) is not None:
                 metadata[key] = _clean(metadata[key], 128)
-        for key in ("decision_source", "tier", "rationale"):
-            if record.get(key) is not None:
-                metadata[key] = _clean(record[key], 1000 if key == "rationale" else 128)
+        tier = record.get("tier")
+        source = record.get("decision_source")
+        if tier is not None:
+            metadata["tier"] = _clean(tier, 128)
+        # A claimed source must agree with a recorded original tier.
+        if isinstance(source, str) and source in _DECISION_SOURCES and (tier is None or tier == source):
+            metadata["decision_source"] = source
+        if tier != "llm" and not (tier is None and metadata.get("decision_source") == "llm"):
+            metadata.pop("model_version", None)
+        # Legacy prose fields remain accepted at the envelope boundary. The
+        # derived graph stores structured provenance rather than free-form evidence.
         if "findings" in record:
-            findings = _items(record["findings"], 8)
-            metadata["findings"] = [text for value in findings if (text := _clean(value, 320))]
+            _items(record["findings"], 8)
         if "auto_closed" in record:
             if type(record["auto_closed"]) is not bool:
                 raise ValueError("invalid_auto_closed")
@@ -139,9 +153,14 @@ def normalize_derived(profile, record, *, tenant_id, source_instance):
             "part_count": part_count, "part": part,
         }
         metadata["binding_alert_count"] = _integer(record["binding_alert_count"], len(members), min(metadata["alert_count"], 4096))
-        for key in ("case_number", "title", "summary", "severity", "status", "creation_method"):
+        binding_count = metadata["binding_alert_count"]
+        expected_members = max(0, min(CASE_PART_LIMIT, binding_count - part * CASE_PART_LIMIT))
+        if len(members) != expected_members or binding_count > part_count * CASE_PART_LIMIT:
+            raise ValueError("incomplete_case_part")
+        metadata["case_revision_id"] = revision_id
+        for key in ("case_number", "title", "severity", "status", "creation_method"):
             if record.get(key) is not None:
-                metadata[key] = _clean(record[key], 1000 if key == "summary" else 256)
+                metadata[key] = _clean(record[key], 256)
 
     # Each relationship cites the authoritative SOC record. Any cited external
     # evidence identifiers are references and confer no independent verification.

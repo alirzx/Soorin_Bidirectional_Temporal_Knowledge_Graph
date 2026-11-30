@@ -39,7 +39,7 @@ pub async fn bind_tenant(
     Ok(Json(json!({"ok":true})))
 }
 
-fn hex_digest(bytes: &[u8]) -> String {
+pub(super) fn hex_digest(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -813,9 +813,29 @@ async fn process_locked(
             "soc_materialization_pending; identities pending",
         ));
     }
-    let payload = render(event)?;
-    let key = format!("statements:{}", field(&payload, "external_id")?);
-    let ready:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM documents WHERE source_id=$1 AND external_key=$2 AND deleted_at IS NULL AND status='ready' AND graph_status='done')").bind(source_id).bind(&key).fetch_one(&state.pool).await?;
+    let key = external_key;
+    let expected_sha = if matches!(
+        event["curated_payload_version"].as_str(),
+        Some("agentic-soc.triage-result.v1" | "agentic-soc.case-record.v1")
+    ) {
+        Some(
+            super::sources_routes::statements_document_checksum(&serde_json::to_vec(&rendered)?)
+                .map_err(anyhow::Error::msg)?
+                .ok_or_else(|| anyhow::anyhow!("soc_derived_document_missing"))?,
+        )
+    } else {
+        None
+    };
+    let ready: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM documents WHERE source_id=$1 AND external_key=$2
+         AND deleted_at IS NULL AND status='ready' AND graph_status='done'
+         AND ($3::text IS NULL OR sha256=$3))",
+    )
+    .bind(source_id)
+    .bind(&key)
+    .bind(expected_sha.as_deref())
+    .fetch_one(&state.pool)
+    .await?;
     if !ready {
         return Err(wait_for_dependency(
             "soc_materialization_pending; document pending",
@@ -847,10 +867,24 @@ async fn process_locked(
             ));
         }
     }
-    sqlx::query("UPDATE soorin_ingestion_receipts SET status='bound',failure_code=NULL,updated_at=now() WHERE id=$1")
-        .bind(id)
-        .execute(&state.pool)
-        .await?;
+    let updated = sqlx::query(
+        "UPDATE soorin_ingestion_receipts SET status='bound',failure_code=NULL,updated_at=now()
+         WHERE id=$1 AND ($4::text IS NULL OR EXISTS (
+             SELECT 1 FROM documents WHERE source_id=$2 AND external_key=$3 AND sha256=$4
+             AND deleted_at IS NULL AND status='ready' AND graph_status='done'
+         ))",
+    )
+    .bind(id)
+    .bind(source_id)
+    .bind(&key)
+    .bind(expected_sha.as_deref())
+    .execute(&state.pool)
+    .await?;
+    if updated.rows_affected() != 1 {
+        return Err(wait_for_dependency(
+            "soc_materialization_pending; document changed",
+        ));
+    }
     tracing::debug!(receipt_id=%id, kb_id=%kb, %source_id, "soc.receipt_bound");
     Ok(())
 }
@@ -1237,6 +1271,36 @@ mod rendering_tests {
             .find(|row| row[2] == "has source record id")
             .unwrap();
         assert_eq!(metadata[1], "current");
+    }
+
+    #[test]
+    fn a_case_document_revision_replaces_the_same_key_with_distinct_content() {
+        let mut event = json!({
+            "curated_payload_version": "agentic-soc.case-record.v1",
+            "source_record_id": "case:0",
+            "event_type": "soc_case",
+            "tenant_id": "blue",
+            "source_system": "splunk",
+            "source_instance": "fixture",
+            "event_time": "2026-11-30T10:00:00Z",
+            "content_checksum": "first",
+            "attributes": {},
+            "evidence": [],
+            "entities": [{"entity_id":"case","entity_type":"SOCCase","normalized_value":"case"}]
+        });
+        let first = render(&event).unwrap();
+        event["event_time"] = json!("2026-11-30T11:00:00Z");
+        event["content_checksum"] = json!("second");
+        let second = render(&event).unwrap();
+        assert_eq!(first["external_id"], second["external_id"]);
+        let checksum = |document: &Value| {
+            super::super::sources_routes::statements_document_checksum(
+                &serde_json::to_vec(document).unwrap(),
+            )
+            .unwrap()
+            .unwrap()
+        };
+        assert_ne!(checksum(&first), checksum(&second));
     }
 
     #[test]
