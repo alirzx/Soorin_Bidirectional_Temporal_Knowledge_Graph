@@ -180,3 +180,7 @@ Start with [Local Development](docs/soorin/LOCAL_DEVELOPMENT.md) for an engineer
 ## License and acknowledgments
 
 Licensed under [Apache-2.0](LICENSE). Soorin TKG builds on the [Utopia](README.upstream.md) project; the original notices and upstream documentation are preserved.
+
+## SOC derived knowledge
+
+The curated ingest path supports versioned SOC triage decisions and Case membership on authorized Splunk Statements sources. See the [derived record contracts](docs/soorin/SOC_DERIVED_RECORDS_V1.md) for identity, scope, limits and qualification.

@@ -1,0 +1,27 @@
+# SOC derived records
+
+The curated preview and ingest endpoints accept the existing Splunk Alert profile and two additional profiles on authorized Splunk Statements sources. The source bearer and registered KB determine tenant and source scope. The envelope contains only `profile` and `record`. Native validation still enforces checksum v3, temporal bounds and the existing 17 entity and 15 relation types.
+
+| Profile | Source record identity | Graph identity |
+|---|---|---|
+| `agentic-soc.triage-result.v1` | UUID of the durable SOC decision event | Source-scoped `TriageDecision` with `soc_decision_id` |
+| `agentic-soc.case-record.v1` | Case UUID plus zero-based part number | Source-scoped `SOCCase` with `soc_case_id` |
+
+Triage requires decision, alert and run UUIDs, agent, decision time, confidence semantics, confidence on the 0–1 scale, and one of `true_positive`, `benign_true_positive`, `false_positive`, `benign` or `needs_review`. Model version is optional. Durable `HAS_DECISION` links use the same `soc_alert_row_id` authority as the Alert profile. Optional explicit evidence, Case and supersession references are recorded with the existing ontology. Classifications and their scores are attributed assertions.
+
+Case records require Case UUID, revision UUID, creation and revision time, part number and count, total Case and binding Alert counts, and at most 64 distinct member Alert UUIDs per part. Each part uses the same authoritative Case identity. Part source records remain stable across revisions so the native replacement and receipt previous-revision checks apply independently to each part. The producer sends empty retained tail parts when a Case shrinks. Complete coverage across all parts is a producer-side receipt check. Mixed revision visibility and historical retrieval after replacement require a materialization acceptance test.
+
+```mermaid
+flowchart LR
+  Workspace --> SPL[Authorized Splunk Statements source]
+  SPL --> Ingress[Curated preview and ingest]
+  Ingress --> Validate[Canonical event and native validation]
+  Validate --> Receipt --> Statements --> Graph
+  Alert[SecurityAlert] -->|HAS_DECISION| Decision[TriageDecision]
+  Alert -->|PART_OF_CASE| Case[SOCCase]
+  Decision -->|PART_OF_CASE if recorded| Case
+```
+
+The adapter emits bounded literal facts on the derived entity. The native renderer maps these fields into Statements along with canonical relations and provenance. Case title, description and triage rationale are curated text with conservative filtering. Raw logs, prompts, model responses and operational response proposals are excluded. Search coverage and bitemporal visibility must be verified against the deployed runtime before release.
+
+Run `python3 -m unittest soorin.tests.contracts.test_soc_derived -v` for hermetic adapter qualification.
