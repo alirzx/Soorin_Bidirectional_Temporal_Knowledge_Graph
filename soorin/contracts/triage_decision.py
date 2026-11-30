@@ -18,7 +18,7 @@ class TriageDecision:
     confidence_semantics: str
     evidence_ids: tuple[str, ...]
     decided_at: str
-    model_version: str
+    model_version: str | None
     revision: int = 1
     review_status: str = "pending"
     human_override: str | None = None
@@ -31,9 +31,11 @@ class TriageDecision:
             raise ValueError("confidence must be finite in [0,1]")
         if not self.confidence_semantics.strip() or self.revision < 1:
             raise ValueError("confidence semantics and positive revision required")
-        for name in ("decision_id", "tenant_id", "alert_id", "investigation_run_id", "agent_id", "model_version"):
-            if not getattr(self, name).strip():
+        for name in ("decision_id", "tenant_id", "alert_id", "investigation_run_id", "agent_id"):
+            if not isinstance(getattr(self, name), str) or not getattr(self, name).strip():
                 raise ValueError(f"{name} is required")
+        if self.model_version is not None and (not isinstance(self.model_version, str) or not self.model_version.strip()):
+            raise ValueError("invalid model version")
         if self.review_status not in {"pending", "approved", "rejected", "overridden"}:
             raise ValueError("unsupported review status")
         if self.human_override is not None and self.human_override not in VERDICTS:

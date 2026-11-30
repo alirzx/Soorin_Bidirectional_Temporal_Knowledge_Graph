@@ -422,14 +422,27 @@ fn render(event: &Value) -> anyhow::Result<Value> {
             fact.get("valid_to").unwrap_or(&Value::Null)
         ]));
     }
+    let derived_anchor = match event["curated_payload_version"].as_str() {
+        Some("agentic-soc.triage-result.v1") => Some("TriageDecision"),
+        Some("agentic-soc.case-record.v1") => Some("SOCCase"),
+        _ => None,
+    };
+    let decision_id = &event["source_record_id"];
     let anchor = &event["entities"]
         .as_array()
         .unwrap()
         .iter()
         .min_by_key(|entity| match entity["entity_type"].as_str() {
-            Some("SecurityAlert") => 0,
-            Some("SplunkNotable") => 1,
-            Some("SecurityEvent") => 2,
+            Some("TriageDecision")
+                if derived_anchor == Some("TriageDecision")
+                    && &entity["source_identifiers"]["soc_decision_id"] == decision_id =>
+            {
+                0
+            }
+            Some("SOCCase") if derived_anchor == Some("SOCCase") => 0,
+            Some("SecurityAlert") => 1,
+            Some("SplunkNotable") => 2,
+            Some("SecurityEvent") => 3,
             _ => 10,
         })
         .unwrap()["entity_id"];
@@ -1202,6 +1215,30 @@ mod rendering_tests {
             Some(previous)
         ));
     }
+    #[test]
+    fn derived_receipt_metadata_uses_the_event_decision_anchor() {
+        let event = json!({
+            "curated_payload_version": "agentic-soc.triage-result.v1",
+            "source_record_id": "decision-b",
+            "tenant_id": "blue",
+            "source_system": "splunk",
+            "source_instance": "fixture",
+            "entities": [
+                {"entity_id":"previous","entity_type":"TriageDecision","source_identifiers":{"soc_decision_id":"decision-a"}},
+                {"entity_id":"alert","entity_type":"SecurityAlert"},
+                {"entity_id":"current","entity_type":"TriageDecision","source_identifiers":{"soc_decision_id":"decision-b"}}
+            ]
+        });
+        let rendered = render(&event).unwrap();
+        let metadata = rendered["s"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row[2] == "has source record id")
+            .unwrap();
+        assert_eq!(metadata[1], "current");
+    }
+
     #[test]
     fn asserted_fact_is_not_relabelled_as_observed() {
         let mut event: Value = serde_json::from_str::<Value>(include_str!(

@@ -40,7 +40,9 @@
                   "profile": {
                     "type": "string",
                     "enum": [
-                      "agentic-soc.splunk-curated.v1"
+                      "agentic-soc.splunk-curated.v1",
+                      "agentic-soc.triage-result.v1",
+                      "agentic-soc.case-record.v1"
                     ]
                   },
                   "record": {
@@ -120,7 +122,9 @@
                   "profile": {
                     "type": "string",
                     "enum": [
-                      "agentic-soc.splunk-curated.v1"
+                      "agentic-soc.splunk-curated.v1",
+                      "agentic-soc.triage-result.v1",
+                      "agentic-soc.case-record.v1"
                     ]
                   },
                   "record": {

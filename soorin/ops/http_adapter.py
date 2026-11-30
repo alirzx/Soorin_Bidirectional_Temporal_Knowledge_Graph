@@ -7,6 +7,7 @@ import json
 import sys
 from soorin.contracts.json_input import load_object, MAX_INPUT_BYTES
 from soorin.ops.preview import preview
+from soorin.adapters.soc_derived import CASE_PROFILE, TRIAGE_PROFILE, normalize_derived
 
 MAX_TRANSPORT_BYTES = 2 * MAX_INPUT_BYTES + 16384
 
@@ -16,10 +17,16 @@ PROFILE = 'agentic-soc.splunk-curated.v1'
 def normalize(request):
     if set(request) != {'profile', 'record', 'tenant_id', 'source_system', 'source_instance'}:
         raise ValueError('invalid_adapter_envelope')
-    if request['profile'] != PROFILE or request['source_system'] != 'splunk':
+    if request['source_system'] != 'splunk' or request['profile'] not in (PROFILE, TRIAGE_PROFILE, CASE_PROFILE):
         raise ValueError('unsupported_source_profile')
     if not isinstance(request['record'], dict):
         raise ValueError('record_must_be_object')
+    if request['profile'] != PROFILE:
+        event = normalize_derived(request['profile'], request['record'], tenant_id=request['tenant_id'],
+                                  source_instance=request['source_instance'])
+        return {'schema_version': 'soorin.ingestion-preview.v1', 'canonical_event': event.to_dict(),
+                'warnings': [], 'ner_status': 'disabled', 'ner_proposals': [],
+                'persistent_writes': False, 'submission_status': 'NOT RUN'}
     event, result = preview(json.dumps(request['record']), tenant_id=request['tenant_id'],
                             source_instance=request['source_instance'])
     # Extraction warnings can contain invalid source values. HTTP diagnostics
