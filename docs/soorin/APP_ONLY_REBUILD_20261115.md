@@ -1,5 +1,7 @@
 # Existing QA: bounded application-only rebuild and acceptance
 
+> Historical engineering record / compatibility procedure. Do not execute its deployment commands against the current stack. Use [Source deployment](SOURCE_DEPLOYMENT.md) for the canonical isolated-model workflow. Historical measurements and decisions are retained for audit.
+
 **Future separately approved session only.** None of the backup, build, stop,
 start or acceptance writes below were executed in the source-hardening pass.
 Read-only labels, ports, volumes, Compose configuration, UID, Python import,

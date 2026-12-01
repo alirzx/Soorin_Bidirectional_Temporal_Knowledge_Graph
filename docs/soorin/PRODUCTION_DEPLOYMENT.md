@@ -1,5 +1,7 @@
 # Independent Soorin deployment
 
+> **Canonical deployment:** use [Source deployment](SOURCE_DEPLOYMENT.md) with isolated model workers. The immutable registry instructions below describe a retained compatibility path and are not the current Server 55 runbook. Preserve security, backup and rollback requirements regardless of deployment mode.
+
 For local and Server 55 source builds, use the [isolated source deployment procedure](SOURCE_DEPLOYMENT.md).
 
 Status: configuration prepared and statically validated. No image built, release

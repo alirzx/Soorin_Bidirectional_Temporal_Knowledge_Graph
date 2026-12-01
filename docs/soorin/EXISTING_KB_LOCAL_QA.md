@@ -1,5 +1,7 @@
 # Existing-KB Soorin SOC QA: controlled local E2E
 
+> Historical engineering record / compatibility procedure. Do not execute its deployment commands against the current stack. Use [Source deployment](SOURCE_DEPLOYMENT.md) for the canonical isolated-model workflow. Historical measurements and decisions are retained for audit.
+
 > Current existing-QA upgrade: follow [the application-only rebuild runbook](APP_ONLY_REBUILD_20261115.md) and [final source report](FINAL_SOURCE_HARDENING_20261115.md). Both running Compose labels identify **`.env`**, so pass `QA_ENV_FILE=.env`. Preserve the historical lab and both volumes; test new ingestion in a new synthetic KB. Earlier full-stack startup and v2-marker examples below are historical and are superseded for this upgrade.
 
 **Purpose:** Qualify a clean source-built Soorin app/DB using the already-created

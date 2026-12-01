@@ -1,5 +1,7 @@
 # Local development
 
+> Canonical local source builds use [Source deployment](SOURCE_DEPLOYMENT.md). The older Makefile/QA examples below are compatibility procedures for explicitly disposable labs only, not current Server 55 operations.
+
 For local and Server 55 source builds, use the [isolated source deployment procedure](SOURCE_DEPLOYMENT.md).
 
 Repository: `/mnt/X/Soorin/soorin_bi_TKG/utopia`; active branch: `main`. Preserve existing services and volumes.
@@ -73,7 +75,7 @@ identity by itself. The older generic Makefile `build`, `up`, `health`, and
 `migrations` targets still use the legacy Sprint-1 defaults. Do not use those
 for V1 QA. Do not run destructive cleanup against any pre-existing stack.
 
-## Unified local model service
+## Historical QA model compatibility service
 
 The previous `embedding`, `reranker`, and `ner` Compose services are replaced
 with a single service named `models`. The shared image runs three separate role

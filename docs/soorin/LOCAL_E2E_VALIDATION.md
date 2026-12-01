@@ -1,5 +1,7 @@
 # Isolated synthetic E2E validation
 
+> Historical engineering record / compatibility procedure. Do not execute its deployment commands against the current stack. Use [Source deployment](SOURCE_DEPLOYMENT.md) for the canonical isolated-model workflow. Historical measurements and decisions are retained for audit.
+
 The current native harness is `python3 -m soorin.e2e.native_validation`. Without
 `--execute` it reports NOT RUN. It requires `SOORIN_DISPOSABLE_ACCEPTANCE=1` for
 live execution, accepts only loopback API port 2516 and creates fresh synthetic

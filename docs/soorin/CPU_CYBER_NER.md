@@ -32,14 +32,9 @@ The published config exposes `Indicator`, `Malware`, `Organization`, `System`, a
 
 **Readiness:** Adapter and mock tests exist; actual CPU inference, model artifacts, and compatibility with installed Transformers/PyTorch are **unverified** in this branch.
 
-## Unified model deployment
+## Isolated model deployment
 
-The optional NER checkpoint shares a single CPU serving container with
-BGE-M3 and the BGE reranker. The NER listener is `models:8082/ner`
-(loopback QA port 2813), and its immutable checkpoint is stored only in the
-dedicated read-only `soorin_ner_cache` volume. All three snapshots must pass
-offline verification before the combined service starts. No NER proposal is
-automatically materialized as an authoritative SOC graph fact.
+Use `models-ner` with profile `models-isolated-ner` and `SOORIN_ENABLE_NER=on` in the canonical [source deployment](SOURCE_DEPLOYMENT.md). Its private worker listens on 8080; the proxy exposes `http://models:8082/ner` to the app. Verify the pinned NER cache offline, reuse the compatible CPU image, then qualify readiness and synthetic English inference. It has independent resources and queue. No NER proposal is automatically materialized as an authoritative SOC graph fact. The next Server 55 rollout targets NER activation; actual inference is still a gate.
 
 ## V1 baseline update
 

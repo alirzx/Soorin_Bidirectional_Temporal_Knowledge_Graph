@@ -1,9 +1,7 @@
 # Model artifact lifecycle
 
 Five distinct stages must be reported separately: metadata verification, artifact
-download, artifact integrity, model loading, and inference. Only the first three
-are permitted in the current engineering phase. No real model was loaded or
-executed during this pass.
+download, artifact integrity, model loading, and inference. Record each stage independently; download or hash verification does not prove inference. Run real inference only during the approved qualification window.
 
 Pins are in `soorin/services/cpu_models.py`: BGE-M3 `5617a9f...`, reranker
 `953dc6f...`, NER `1ad52f1...`; full revisions appear in
@@ -19,11 +17,8 @@ Commands:
 - `verify-artifacts --role ROLE --cache PATH [--hashes]`: offline filesystem-only
   inspection. Checks the expected snapshot, manifest identity, required config,
   tokenizer and weights, file coverage/sizes and optional SHA256/git-blob hashes.
-- `serve --role ROLE`: legacy isolated single-role launcher.
-- `serve-all --cache /models`: deployment command; integrity-verifies and loads
-  embedding, reranker and NER from `/models/<role>` **before opening ports**
-  8080/8081/8082. Each snapshot is a separate read-only volume. The three
-  listeners share one process and one bounded inference slot. Never use it as an artifact inspection command.
+- `serve --role ROLE`: canonical isolated worker launcher; verifies and loads only that role from its own cache.
+- `serve-all --cache /models`: retained compatibility launcher, not the current source deployment.
 - Legacy `init` is retained as a **download-only** alias. It no longer establishes
   model/dependency compatibility or inference readiness.
 
@@ -58,34 +53,9 @@ are readable by that UID; do not use world-writable permissions. Compose prefixe
 cache volumes with its project name; validation caches are separate. Never prune
 or remove a cache as a startup repair.
 
-## Consolidated QA deployment (one image, one container)
+## Isolated source deployment
 
-Use `make qa-model-build`, then `make qa-model-create`. Compose creates
-three independent named volumes: `soorin-tkg-v1-qa_soorin_embedding_cache`,
-`soorin-tkg-v1-qa_soorin_reranker_cache`, and
-`soorin-tkg-v1-qa_soorin_ner_cache`. Model download must mount each volume
-**writable** at `/models` in a temporary `docker run` and pass
-`--cache /models`; never write to the read-only serving mounts.
-
-```bash
-# Replace ROLE with embedding, reranker or ner, one role at a time.
-ROLE=embedding
-VOLUME="soorin-tkg-v1-qa_soorin_${ROLE}_cache"
-IMAGE=soorin-tkg-v1-qa-models:latest
-timeout 1800s docker run --rm --pull never --user 0 --entrypoint python \
-  -e HF_HUB_OFFLINE=0 -e TRANSFORMERS_OFFLINE=0 \
-  -v "$VOLUME:/models" "$IMAGE" -m soorin.services.cpu_models \
-  download --role "$ROLE" --cache /models
-docker run --rm --pull never --network none --read-only --user 65532:65532 \
-  --entrypoint python -e PYTHONDONTWRITEBYTECODE=1 \
-  -v "$VOLUME:/models:ro" "$IMAGE" -m soorin.services.cpu_models \
-  verify-artifacts --role "$ROLE" --cache /models --hashes
-```
-
-Repeat for **all three** roles and require three PASS reports before
-`make qa-model-up QA_EXECUTE=YES`. One missing cache blocks the unified service.
-Do not delete the existing `soorin-tkg-v1-qa-embedding` image or legacy
-caches to make this work. The model container has no access to TKG DB volumes.
+Use [Source deployment](SOURCE_DEPLOYMENT.md#provision-the-caches) for the exact cache preparation and verification commands. Inventory the actual named volumes, verify each enabled role with the selected CPU image, and keep cache mounts read-only during serving. The NER cache is independent; a missing NER snapshot must not require rebuilding embedding or reranker. Never delete existing caches to repair readiness.
 
 ## Slow Hugging Face CDN and terminal disconnect recovery
 
@@ -134,10 +104,9 @@ details and may include diagnostic URLs: keep it local and sanitized.
 
 Only after a successful download, run the **offline** `verify-artifacts
 --hashes` on that role's cache. Download-time `PASS` with
-`hashes_checked=false` is not a full hash verification. Do not start the
-unified `models` container until all three cache verifications pass.
+`hashes_checked=false` is not a full hash verification. Do not start an isolated worker until its own cache verification passes.
 
-## Observed during this pass
+## Historical cache observations (not current inventory)
 
 `soorin_master_embedding_cache` and `soorin_master_ner_cache` contain required
 snapshot files, no `.incomplete` blob was found, and neither has the new manifest.

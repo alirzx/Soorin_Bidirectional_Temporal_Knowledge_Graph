@@ -3,8 +3,7 @@
 Run `scripts/source_deploy.py` from a clean, approved checkout. Use Python 3.11+,
 Docker with BuildKit and Compose v2.24.4+ (including the override/reset tags).
 Use one operator and one Docker context throughout the maintenance window.
-The immutable registry deployment retains its own digest validator and command.
-[Immutable deployment](SERVER55_PRODUCTION_RELEASE.md#canonical-hardened-production-interface)
+This is the canonical source deployment for local and Server 55 operation. Older unified-model and immutable-registry configurations are retained for compatibility, not the current rollout. See [production operations](PRODUCTION_DEPLOYMENT.md).
 
 ## Topology and configuration
 
@@ -15,10 +14,11 @@ The immutable registry deployment retains its own digest validator and command.
 | models-proxy | Internal DNS alias models on the app's models network, forwards to the private worker network | 0.15 CPU / 128 MiB |
 | models-embedding | Offline BAAI/bge-m3 on port 8080 through proxy, read-only /models/embedding | 1.2 CPUs / 3 GiB |
 | models-reranker | Offline BAAI/bge-reranker-v2-m3 on port 8081 through proxy, read-only /models/reranker | 1.4 CPUs / 3 GiB |
+| models-ner | Offline cybersecurity NER on proxy port 8082; read-only /models/ner; opt-in profile, required for the next Server 55 qualification | 0.25 CPU / 896 MiB |
 
 Allow host, build, page-cache and backup headroom above the combined runtime limits.
 Measure concurrency, RSS, cold-start time and queue deadlines on the target.
-Both workers run as UID 65532 using one CPU-only image. Configure workspace model
+Each enabled worker runs independently as UID 65532 using the same CPU-only image. Each owns its inference queue, process and cache; enabling NER does not activate automatic NER extraction. Configure workspace model
 identities using the pinned revisions in `soorin/services/cpu_models.py`. The app trusts
 `http://models:8080` and `http://models:8081`. Ordinary serving verifies local
 artifacts with hashes. The app, proxy, and workers use read-only root filesystems.
@@ -136,9 +136,10 @@ stop and remove only that container under the approved plan, retaining its image
 ```bash
 run config
 run build-app
-run build-models
+# Reuse the qualified CPU image; build-models only at the selected model revision if needed.
 run images
 run preflight
+# For unchanged topology: run up --app-only. For approved NER activation:
 run up
 run health
 run status
@@ -256,9 +257,9 @@ SOORIN_PROD_DATA_VOLUME=soorin-tkg-server55_fresh_data_20261128
 SOORIN_EMBEDDING_CACHE_VOLUME=soorin-tkg-server55_soorin_embedding_cache
 SOORIN_RERANKER_CACHE_VOLUME=soorin-tkg-server55_soorin_reranker_cache
 SOORIN_NER_CACHE_VOLUME=soorin-tkg-server55_soorin_ner_cache
-SOORIN_ENABLE_NER=off
+SOORIN_ENABLE_NER=on
 SOORIN_MODEL_DIAGNOSTICS=off
-SOORIN_SOC_INTEGRATION=off
+SOORIN_SOC_INTEGRATION=on
 SOORIN_MODEL_BUILD_REVISION=568b3aa7cd9497cb598506dc841f5b809b8483ca
 SOORIN_BUILD_JOBS=1
 SOORIN_DB_MAX_CONNECTIONS=8
@@ -267,6 +268,8 @@ SOORIN_RERANK_DEADLINE_SECONDS=165
 SOORIN_RERANK_MAX_CANDIDATES=16
 SOORIN_RERANK_BATCH_SIZE=8
 ```
+
+The example is the target for the next Server 55 rollout, not proof of deployed settings. NER is currently absent; verify its existing cache offline before setting on. Preserve the existing SOC integration and quiesce/drain its writers during the matched backup and cutover window. Do not disable or recreate bindings, KBs or credentials merely to upgrade. If NER verification fails, keep it off and report the incomplete gate.
 
 The model image reference must resolve to the existing qualified CPU image with
 the selected revision label. With the template naming convention, keep
@@ -326,10 +329,11 @@ docker inspect --format '{{.Name}} {{.Config.Image}} {{json .HostConfig.PortBind
 docker stop "$TKG_CADDY_ID" && docker rm "$TKG_CADDY_ID"
 ```
 
-Recreate only the app and qualify direct HTTP from an authorized LAN client.
+For unchanged topology recreate only the app. For the planned NER activation, review the effective configuration and use full `run up` (no build or pull); it creates the NER worker and updates changed services. Do not force-recreate DB or existing workers. Check their container IDs and mounts before and after. `--app-only` cannot create NER. Qualify direct HTTP from an authorized LAN client.
 
 ```bash
-run up --app-only
+# With NER newly enabled, use run up instead of app-only.
+run up
 run health
 run status
 base=http://192.168.0.55:2516
@@ -344,8 +348,7 @@ session surviving refresh, logout, closed registration, and separate workspace
 and knowledge-base permissions using synthetic accounts. Verify a successful
 embedding and reranking request against the saved model configuration.
 
-After the LAN checks, set `SOORIN_SOC_INTEGRATION=on` only for authorized synthetic
-integration. Inspect the existing `aisoc-tkg` network, then run `run config`,
+Preserve `SOORIN_SOC_INTEGRATION=on` for the existing authorized integration; on a fresh isolated lab enable it only after bootstrap. Inspect the existing `aisoc-tkg` network, then run `run config`,
 `run preflight`, `run up --app-only` and `run health`. From the authorized SOC
 service, confirm `http://soorin-tkg:1516`, Reader, Ingest and Receipt Status scope
 and a synthetic delivery. PostgreSQL and the model services stay on their

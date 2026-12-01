@@ -1,5 +1,7 @@
 # Soorin SOC Lab: local smoke runbook
 
+> Historical engineering record / compatibility procedure. Do not execute its deployment commands against the current stack. Use [Source deployment](SOURCE_DEPLOYMENT.md) for the canonical isolated-model workflow. Historical measurements and decisions are retained for audit.
+
 > Historical checkpoint. Current behavior and evidence are in [Final acceptance](FINAL_ACCEPTANCE_REPORT.md) and [Production architecture](PRODUCTION_ARCHITECTURE.md).
 
 ## Prerequisites and deployed baseline

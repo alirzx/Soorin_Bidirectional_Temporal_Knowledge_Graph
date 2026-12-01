@@ -1,5 +1,7 @@
 # Soorin TKG: private LAN/VPN host binding for the source-build stack
 
+> Historical engineering record / compatibility procedure. Do not execute its deployment commands against the current stack. Use [Source deployment](SOURCE_DEPLOYMENT.md) for the canonical isolated-model workflow. Historical measurements and decisions are retained for audit.
+
 This note applies to `docker-compose.soorin-dev.yml` (the existing source-build
 QA/staging stack), **not** the hardened production Compose profile.
 

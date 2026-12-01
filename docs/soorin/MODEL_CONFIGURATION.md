@@ -11,16 +11,7 @@ profile does not affect basic application health or deterministic SOC alignment.
 | reranker | BAAI/bge-reranker-v2-m3@953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e | http://models:8081 | 127.0.0.1:2812 | /models/reranker |
 | NER | bnsapa/cybersecurity-ner@1ad52f1a7686a58da2a427c0706d8b868df47181 | http://models:8082/ner | 127.0.0.1:2813 | /models/ner |
 
-One build image and one service `models` now serve all three pinned roles in
-**one CPU-only Python process**. The three named cache volumes remain separate,
-read-only at runtime, and scoped to the Compose project. The complete model
-service requires all three verified snapshots and loads all three before
-binding its three role-specific HTTP listeners. Any failed integrity check or
-model load fails startup; it does not silently degrade. The shared inference
-semaphore serializes heavy requests. Expect coupled restart and larger peak RAM
-than three independently started services. The 7 GiB container limit is only a
-ceiling; benchmark on the host before production.
-
+One CPU image serves three independent containers: `models-embedding`, `models-reranker`, and opt-in `models-ner`. Each listens on its own private port 8080; `models-proxy` exposes the stable app-facing ports 8080/8081/8082. Each worker has its own read-only pinned cache, bounded queue and independent restart lifecycle. Source deployment publishes no model ports by default; diagnostics expose only embedding and reranking on loopback. NER's historical 2813 port applies to compatibility QA only.
 
 ## Prepare artifacts, then serve in a separate acceptance phase
 
@@ -29,12 +20,7 @@ and offline `verify-artifacts` commands. `init` is a compatibility alias for
 **download only**. It never loads a model. Production caches are read-only;
 artifact preparation must explicitly mount the selected cache read-write.
 
-The consolidated service has 3 CPUs, 7 GiB memory, UID/GID 65532 and one shared inference slot,
-batches <=16, and bounded request text. `serve-all` verifies and loads all three pinned local snapshots offline;
-missing artifacts fail startup. `soorin.ops.models smoke` performs real inference
-and must only run in a separately authorized model acceptance phase. Development
-ports are loopback 2811/2812/2813. Production overlay publishes no model ports.
-No GPU or provider key is needed for local CPU execution.
+Default isolated caps are 1.2 CPU / 3 GiB for embedding, 1.4 CPU / 3 GiB for reranker, and 0.25 CPU / 896 MiB for NER. Verify each enabled cache separately. Use the existing CPU image when its pinned revision is compatible. Follow [Source deployment](SOURCE_DEPLOYMENT.md) for profiles and readiness. No GPU or provider key is needed for local CPU execution.
 
 Embedding and reranking inspect the first 512 tokens, with input bounded by
 16,000 characters. Native reranking additionally bounds query/text to 4,000 /
@@ -110,8 +96,7 @@ Generic provider model IDs retain the original one-request/input and vector
 magnitude behavior; they do not inherit BGE window pooling. Bare unpinned aliases
 are not the qualified native CPU identity.
 
-One shared heavy inference slot has four bounded waiters with a 20-second wait
-limit. Each role listener also bounds request-handler threads to eight and read
+Each isolated worker has its own inference slot and configurable queue. Source defaults are embedding capacity 2 / timeout 6 seconds, reranker and NER capacity 1 / timeout 3 seconds. Historical unified queue limits do not apply. Each role listener also bounds request-handler threads to eight and read
 waits to 15 seconds. Invalid requests are checked before queueing/loading;
 422 means invalid request, 429 busy includes `Retry-After: 2`, and 503 indicates
 inference failure. A failed partial client batch returns an error, not a shortened

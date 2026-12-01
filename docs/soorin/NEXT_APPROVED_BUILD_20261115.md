@@ -1,5 +1,7 @@
 # Next approved build and acceptance sequence
 
+> Historical engineering record / compatibility procedure. Do not execute its deployment commands against the current stack. Use [Source deployment](SOURCE_DEPLOYMENT.md) for the canonical isolated-model workflow. Historical measurements and decisions are retained for audit.
+
 These commands were **not executed** in the continuation. They are a handoff for
 a separately approved build/runtime session. Use existing dependencies/images/
 model caches where qualified; stop for missing dependencies rather than silently

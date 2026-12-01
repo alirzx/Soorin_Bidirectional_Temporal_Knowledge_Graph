@@ -1,5 +1,9 @@
 # Server 55 app release
 
+> Historical engineering record / compatibility procedure. Do not execute its deployment commands against the current stack. Use [Source deployment](SOURCE_DEPLOYMENT.md) for the canonical isolated-model workflow. Historical measurements and decisions are retained for audit.
+
+**Current release entry point:** [Server 55 direct LAN HTTP](SOURCE_DEPLOYMENT.md#server-55-direct-lan-http). The older commands below are retained as historical evidence only, including the unified image and immutable registry path. The current source stack uses separate embedding, reranker and optional NER workers behind a private proxy. Do not mix the two deployment modes.
+
 For Server 55 synthetic qualification over direct LAN HTTP, use the [LAN upgrade procedure](SOURCE_DEPLOYMENT.md#server-55-direct-lan-http). For encrypted deployments, use the immutable HTTPS procedure below.
 
 Execute on `192.168.0.55` during an approved release window. The last reported baseline was 111 bound and embedded synthetic alerts. A successful eight-pair POST to the model established reachability. The running Rust revision and the full Search result remain release gates.
