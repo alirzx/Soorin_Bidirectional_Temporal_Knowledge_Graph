@@ -7,7 +7,7 @@ pending. See [acceptance evidence](FINAL_ACCEPTANCE_REPORT.md).
 
 ```mermaid
 flowchart TD
-    SOC[Splunk / Agentic_SOC adapters] --> Contract[Canonical event v1 / checksum v3]
+    SOC[Splunk alerts / SOC triage / Case revisions] --> Contract[Versioned curated or canonical contract]
     Contract --> Auth[Source token + administrator tenant binding]
     Auth --> Receipt[Durable native receipt and job]
     Receipt --> Registry[Scoped authority registry / conflicts / aliases]
@@ -56,8 +56,7 @@ runtime dependency. No semantic extraction or model call was requested.
 Production Compose requires an explicit Soorin image; the generic upstream
 Compose remains a compatibility/development path and is not the Soorin production
 entry point. API exposure defaults to host loopback for a TLS reverse proxy.
-Database and model networks are internal. Models have independent profiles and
-read-only pinned caches. Runtime DB identity is distinct from migration identity;
+Database and model networks are internal. The canonical source topology uses a private proxy and isolated embedding, reranker and opt-in NER workers, with independent queues and read-only pinned caches. See [source deployment](SOURCE_DEPLOYMENT.md). Runtime DB identity is distinct from migration identity;
 the current application still retains migration credentials for vector-index
 DDL. A future external migration runner must account for that dependency.
 
@@ -79,3 +78,7 @@ Tantivy readers use manual reload under the existing writer mutex. See
 ## V1 baseline update
 
 V1 baseline adds a read-only exact authority resolver alongside context, and a local structured preview before native ingestion. Both reuse existing ownership/queue boundaries. Read [baseline trace](V1_BASELINE_HARDENING.md) and [consumer contracts](AGENT_TOOL_CONTRACTS.md). Separate source-bound KBs remain required for distinct native source authorities; no multi-source migration was added.
+
+## Derived knowledge and runtime qualification
+
+The [derived record profiles](SOC_DERIVED_RECORDS_V1.md) reuse native admission, identity and materialization. Receipt binding checks the exact normalized document version. Case parts converge independently; completeness is not an atomic read guarantee. Historical Recon must retain provenance and workspace scope. The next release requires inference qualification for all three isolated model roles and persisted temporal acceptance before activation.

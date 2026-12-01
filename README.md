@@ -40,69 +40,114 @@ The [SOC ontology](docs/soorin/SOC_ONTOLOGY.md) defines security-focused entity 
 ## System architecture
 
 ```mermaid
-flowchart LR
-    subgraph PRODUCERS["Security data producers"]
-        SIEM["SIEM and Splunk alerts"]
-        CURATED["Curated SOC records"]
-        CANONICAL["Canonical knowledge events"]
+flowchart TB
+    subgraph P["01 · Producers"]
+        direction LR
+        SIEM["Splunk / SIEM alerts"]
+        TRI["SOC auto-triage decisions"]
+        CASE["Committed Case revisions"]
+        CAN["Canonical knowledge events"]
     end
-    subgraph INGEST["Source-governed ingestion"]
-        PREVIEW["Preview and normalize"]
-        AUTH["Authenticate source and KB scope"]
-        RECEIPT["Durable receipt and job queue"]
+    subgraph A["02 · Governed admission — Rust API + Python adapters"]
+        direction LR
+        N["Profile validation and normalization"]
+        AUTH["Source authority / tenant / KB scope"]
+        Q["Durable receipts and jobs"]
+        N --> AUTH --> Q
     end
-    subgraph GRAPH["Temporal knowledge engine"]
-        IDENTITY["Canonical identity resolution"]
-        ONTOLOGY["Reviewed ontology"]
-        FACTS["Typed facts and provenance"]
+    subgraph G["03 · Bitemporal knowledge engine"]
+        direction LR
+        ID["Durable identity and aliases"]
+        ST["Versioned Statements"]
+        ON["Reviewed SOC ontology"]
+        F["Typed facts / evidence / provenance"]
+        ID --> ST --> F
+        ON --> F
     end
-    subgraph DATA["Persistent knowledge"]
-        POSTGRES[("PostgreSQL and pgvector")]
-        TANTIVY[("Tantivy BM25 index")]
+    subgraph S["04 · Persistent state"]
+        direction LR
+        PG[("PostgreSQL · authoritative ledger")]
+        V[("pgvector · embedding lineage")]
+        L[("Tantivy · rebuildable lexical index")]
     end
-    subgraph READ["Knowledge retrieval APIs"]
-        EXACT["Exact identity lookup"]
-        HYBRID["Lexical and semantic search"]
-        CONTEXT["Temporal graph context"]
+    subgraph R["05 · Scoped retrieval"]
+        direction LR
+        EX["Exact entity resolution"]
+        HY["Hybrid recall and reranking"]
+        CT["Temporal context and graph evidence"]
     end
-    subgraph CLIENTS["Authorized applications"]
-        UI["Operator UI"]
-        API["REST and MCP"]
-        AGENTS["Agentic_SOC and other agents"]
+    subgraph C["06 · Authorized consumers"]
+        direction LR
+        REST["REST / MCP"]
+        UI["React operator UI"]
+        RECON["Agentic SOC · historical Recon"]
+        REST --> UI
+        REST --> RECON
     end
-    SIEM --> PREVIEW
-    CURATED --> PREVIEW
-    PREVIEW --> AUTH
-    CANONICAL --> AUTH
-    AUTH --> RECEIPT
-    RECEIPT --> IDENTITY
-    ONTOLOGY --> FACTS
-    IDENTITY --> FACTS
-    FACTS --> POSTGRES
-    FACTS --> TANTIVY
-    POSTGRES --> EXACT
-    POSTGRES --> HYBRID
-    POSTGRES --> CONTEXT
-    TANTIVY --> HYBRID
-    EXACT --> API
-    HYBRID --> API
-    CONTEXT --> API
-    API --> UI
-    API -.-> AGENTS
-    MODELS["Optional CPU embedding and reranking"] -.-> HYBRID
-    classDef producer fill:#eff6ff,stroke:#3976ac,color:#183b5b
-    classDef engine fill:#e8f5ed,stroke:#32805b,color:#194c37
-    classDef persistence fill:#f3effd,stroke:#7d6da7,color:#3c3062
-    classDef consumer fill:#fff3e5,stroke:#b88945,color:#5d421e
-    class SIEM,CURATED,CANONICAL producer
-    class AUTH,RECEIPT,IDENTITY,ONTOLOGY,FACTS engine
-    class POSTGRES,TANTIVY persistence
-    class UI,API,AGENTS consumer
+    SIEM --> N
+    TRI --> N
+    CASE --> N
+    CAN --> AUTH
+    Q --> ID
+    F --> PG
+    PG --> V
+    PG --> L
+    PG --> EX
+    PG --> CT
+    PG --> HY
+    V --> HY
+    L --> HY
+    EX --> REST
+    HY --> REST
+    CT --> REST
+    classDef producer fill:#eaf3ff,stroke:#3674b5,color:#173a60
+    classDef engine fill:#e7f5ee,stroke:#2c8058,color:#164b34
+    classDef state fill:#f0ebff,stroke:#7964b3,color:#39275e
+    classDef reader fill:#fff3df,stroke:#b98738,color:#604319
+    class SIEM,TRI,CASE,CAN producer
+    class N,AUTH,Q,ID,ST,ON,F engine
+    class PG,V,L state
+    class EX,HY,CT,REST,UI,RECON reader
 ```
 
-**PostgreSQL** is the authoritative knowledge ledger; **Tantivy** is a rebuildable lexical index, and **pgvector** supports semantic recall. Curated records are previewed and normalized before admission, while already-canonical events use their dedicated authenticated contract. Identity is established by source authority, not search similarity. REST and MCP expose scoped knowledge without direct database access.
+PostgreSQL is authoritative for graph history; Tantivy is a rebuildable current lexical index, and pgvector supports semantic recall. Valid time describes the observed world; knowledge time describes when a fact became recorded knowledge. Exact identity uses governed source authority, not vector similarity. Curated SOC admission uses the reviewed ontology (17 entity types and 15 relation types); it does not automatically promote model proposals into trusted identities.
 
-For deployment boundaries and component design, see [Production Architecture](docs/soorin/PRODUCTION_ARCHITECTURE.md) and [Knowledge Architecture](docs/soorin/SOC_KNOWLEDGE_ARCHITECTURE.md). For data contracts and temporal semantics, see [Manual SOC Ingestion](docs/soorin/MANUAL_SOC_INGESTION.md) and [Temporal Model](docs/soorin/TEMPORAL_MODEL.md).
+### Runtime and deployment topology
+
+```mermaid
+flowchart LR
+    SOC["Agentic SOC"] -->|aisoc-tkg| APP
+    UI["Authorized browser"] --> APP
+    subgraph TKG["Soorin TKG · independent Compose project"]
+        APP["Rust API + React UI"]
+        DB[("PostgreSQL / pgvector")]
+        DATA[("Application data / lexical index")]
+        PX["Models proxy · DNS: models"]
+        APP --> DB
+        APP --> DATA
+        APP --> PX
+        subgraph CPU["Private model-role network · shared CPU image"]
+            E["Embedding · BGE-M3"]
+            R["Reranker · BGE v2-M3"]
+            N["NER · cybersecurity · opt-in"]
+            E --> EC[("Embedding cache")]
+            R --> RC[("Reranker cache")]
+            N --> NC[("NER cache")]
+        end
+        PX -->|8080| E
+        PX -->|8081| R
+        PX -.->|8082| N
+    end
+    APP -.->|Protected external model path when configured| DLP["Privacy gateway"]
+    classDef storage fill:#f0ebff,stroke:#7964b3,color:#39275e
+    classDef model fill:#e7f5ee,stroke:#2c8058,color:#164b34
+    class DB,DATA,EC,RC,NC storage
+    class PX,E,R,N model
+```
+
+Each model worker has an independent process, queue, resource budget and read-only pinned cache. The workers reuse one compatible CPU image; the NER profile must be explicitly enabled and qualified. Model readiness is not proof of inference or graph quality. External model use remains subject to deployment privacy policy. Agentic SOC's own DLP integration is separate from the TKG model network.
+
+See [Production Architecture](docs/soorin/PRODUCTION_ARCHITECTURE.md), [Knowledge Architecture](docs/soorin/SOC_KNOWLEDGE_ARCHITECTURE.md), and [Source Deployment](docs/soorin/SOURCE_DEPLOYMENT.md).
 
 ## From an alert to grounded knowledge
 
@@ -138,8 +183,8 @@ The following are selected endpoints; paths are relative to `/api/v1`.
 
 | Workflow | Endpoint |
 |---|---|
-| Preview a curated SOC alert | `POST /sources/{source_id}/soc/preview` |
-| Submit a curated SOC alert | `POST /sources/{source_id}/soc/ingest` |
+| Preview a curated SOC record | `POST /sources/{source_id}/soc/preview` |
+| Submit a curated SOC record | `POST /sources/{source_id}/soc/ingest` |
 | Submit a canonical SOC event | `POST /sources/{source_id}/knowledge-events` |
 | Check ingestion progress | `GET /kbs/{kb_id}/knowledge/receipts/{receipt_id}` |
 | Resolve a source-backed identity | `POST /kbs/{kb_id}/knowledge/resolve` |
@@ -156,11 +201,37 @@ Soorin TKG is independently deployable. **Agentic_SOC** and other investigation 
 
 See [Producer Mapping](docs/soorin/PRODUCER_MAPPING_V1_20261115.md), [Agentic_SOC Integration](docs/soorin/AGENTIC_SOC_INTEGRATION_V1.md), [Agent Tool Contracts](docs/soorin/AGENT_TOOL_CONTRACTS.md), and [Retrieval & Reranking](docs/soorin/RETRIEVAL_AND_RERANKING.md).
 
+## SOC derived knowledge
+
+| Versioned curated profile | Purpose |
+|---|---|
+| `agentic-soc.splunk-curated.v1` | Authoritative source-backed Alert knowledge |
+| `agentic-soc.triage-result.v1` | Attributed triage decisions with verdict, score and provenance |
+| `agentic-soc.case-record.v1` | Versioned Case membership, including multipart snapshots |
+
+```mermaid
+flowchart LR
+    A["Committed Alert"] --> O["SOC alert outbox"]
+    T["Auto-triage event"] --> D["SOC derived outbox"]
+    C["Committed Case snapshot"] --> D
+    O --> W["Scoped sync worker"]
+    D --> W
+    W --> K["TKG admission and materialization"]
+    K --> G[("Versioned graph")]
+    K --> R["Receipt reconciler"]
+    R --> V["SOC coverage"]
+    G --> H["Historical Recon"]
+    V -.-> H
+    H --> P["SOC privacy boundary / agent runtime"]
+```
+
+Decisions are attributed claims, not verified ground truth. Full rationale, findings and Case descriptions stay in SOC. Exact-version receipt binding checks the expected normalized document and graph readiness; multipart receipt completeness does not guarantee atomic graph visibility. See [Derived Records V1](docs/soorin/SOC_DERIVED_RECORDS_V1.md) for limits and acceptance requirements.
+
 ## Deploy and operate
 
 The repository separates application, model-runtime, and database concerns and provides distinct configurations for development and controlled deployment. Model artifacts, secrets, persistent volumes, and service access are managed outside the source tree.
 
-Build from a reviewed source revision on a local host or Server 55 with isolated CPU embedding and reranking. [Source deployment and rollback](docs/soorin/SOURCE_DEPLOYMENT.md)
+Build from a reviewed source revision with isolated CPU embedding, reranking and opt-in NER. Use preserve mode for existing installations, retain state volumes and caches, reuse compatible model images, and qualify inference before activating new pipelines. [Source deployment and rollback](docs/soorin/SOURCE_DEPLOYMENT.md)
 
 Start with [Local Development](docs/soorin/LOCAL_DEVELOPMENT.md) for an engineering environment or [Deployment & Operations](docs/soorin/PRODUCTION_DEPLOYMENT.md) for the documented deployment, configuration, security, backup, and recovery requirements.
 
@@ -172,15 +243,11 @@ Start with [Local Development](docs/soorin/LOCAL_DEVELOPMENT.md) for an engineer
 | **Ingestion and API contracts** | [Manual SOC Ingestion](docs/soorin/MANUAL_SOC_INGESTION.md) · [OpenAPI Schema](soorin/contracts/schemas/curated_http_v1.openapi.json) |
 | **Identity and temporal semantics** | [Identity Resolution](docs/soorin/ENTITY_RESOLUTION.md) · [Temporal Model](docs/soorin/TEMPORAL_MODEL.md) · [SOC Ontology](docs/soorin/SOC_ONTOLOGY.md) |
 | **Search and agent tools** | [Retrieval & Reranking](docs/soorin/RETRIEVAL_AND_RERANKING.md) · [Agent Tool Contracts](docs/soorin/AGENT_TOOL_CONTRACTS.md) |
-| **Production** | [Hardened Compose and compatibility](docs/soorin/SERVER55_PRODUCTION_RELEASE.md#canonical-hardened-production-interface) |
-| **Integrations** | [Agentic_SOC](docs/soorin/AGENTIC_SOC_INTEGRATION_V1.md) · [Source Mapping](docs/soorin/PRODUCER_MAPPING_V1_20261115.md) |
+| **Production** | [Canonical source deployment](docs/soorin/SOURCE_DEPLOYMENT.md) |
+| **Integrations** | [Agentic_SOC](docs/soorin/AGENTIC_SOC_INTEGRATION_V1.md) · [Source Mapping](docs/soorin/PRODUCER_MAPPING_V1_20261115.md) · [Derived Records](docs/soorin/SOC_DERIVED_RECORDS_V1.md) |
 | **Models, security, and operations** | [Model Configuration](docs/soorin/MODEL_CONFIGURATION.md) · [Security Boundaries](docs/soorin/SECURITY_BOUNDARIES.md) · [Deployment](docs/soorin/PRODUCTION_DEPLOYMENT.md) |
 | **Engineering validation** | [Testing & Evaluation](docs/soorin/TESTING_AND_EVALUATION.md) · [Engineering Documentation Index](docs/soorin/README.md) |
 
 ## License and acknowledgments
 
 Licensed under [Apache-2.0](LICENSE). Soorin TKG builds on the [Utopia](README.upstream.md) project; the original notices and upstream documentation are preserved.
-
-## SOC derived knowledge
-
-The curated ingest path supports versioned SOC triage decisions and Case membership on authorized Splunk Statements sources. See the [derived record contracts](docs/soorin/SOC_DERIVED_RECORDS_V1.md) for identity, scope, limits and qualification.

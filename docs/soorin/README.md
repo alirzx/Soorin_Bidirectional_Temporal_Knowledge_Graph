@@ -2,7 +2,7 @@
 
 **Soorin Temporal Knowledge Graph** is a standalone, evidence-first, bitemporal knowledge service for security operations. Its API and deployment contracts are implemented; a synthetic Server 55 image/model/ingestion/retrieval E2E has passed, while live agents and production acceptance remain pending. This documentation distinguishes *product capabilities*, *source-level validation*, *runtime acceptance* and *production approval*.
 
-[Product overview](../../README.md) · [Current engineering report](FINAL_SOURCE_HARDENING_20261115.md) · [Next app-only build](APP_ONLY_REBUILD_20261115.md)
+[Product overview](../../README.md) · [Canonical deployment](SOURCE_DEPLOYMENT.md) · [Derived knowledge](SOC_DERIVED_RECORDS_V1.md)
 
 ## Documentation map
 
@@ -20,12 +20,12 @@ flowchart TD
 | Audience / purpose | Start here |
 |---|---|
 | Product stakeholders and architects | [Product README](../../README.md) · [Production architecture](PRODUCTION_ARCHITECTURE.md) · [Knowledge architecture](SOC_KNOWLEDGE_ARCHITECTURE.md) |
-| SOC integration developers | [Versioned producer mapping](PRODUCER_MAPPING_V1_20261115.md) · [Agentic_SOC integration](AGENTIC_SOC_INTEGRATION_V1.md) · [Curated and canonical ingestion](MANUAL_SOC_INGESTION.md) · [Curated HTTP OpenAPI](../../soorin/contracts/schemas/curated_http_v1.openapi.json) |
+| SOC integration developers | [Versioned producer mapping](PRODUCER_MAPPING_V1_20261115.md) · [Agentic_SOC integration](AGENTIC_SOC_INTEGRATION_V1.md) · [Curated and canonical ingestion](MANUAL_SOC_INGESTION.md) · [Derived profiles](SOC_DERIVED_RECORDS_V1.md) · [Curated HTTP OpenAPI](../../soorin/contracts/schemas/curated_http_v1.openapi.json) |
 | Graph and data-model engineers | [Reviewed SOC ontology](SOC_ONTOLOGY.md) · [Identity and authority](ENTITY_RESOLUTION.md) · [Bitemporal semantics](TEMPORAL_MODEL.md) · [Source-level call paths](CONTINUATION_ARCHITECTURE.md) |
 | Search and AI engineers | [Hybrid retrieval and GraphRAG](RETRIEVAL_AND_RERANKING.md) · [Agent tools](AGENT_TOOL_CONTRACTS.md) · [Model configuration](MODEL_CONFIGURATION.md) · [Model artifact lifecycle](MODEL_ARTIFACT_MANAGEMENT.md) · [Review-only cybersecurity NER](CPU_CYBER_NER.md) |
 | Security and privacy reviewers | [Security boundaries](SECURITY_BOUNDARIES.md) · [Outbound privacy controls](OUTBOUND_PRIVACY.md) · [Agent compatibility](FUTURE_AGENT_COMPATIBILITY.md) |
 | QA on an existing Workspace and KB | [Existing-KB login, synthetic fixtures and E2E runbook](EXISTING_KB_LOCAL_QA.md) |
-| QA and SRE operators | [App-only upgrade, backup and acceptance](APP_ONLY_REBUILD_20261115.md) · [Later model and integration gates](NEXT_APPROVED_BUILD_20261115.md) · [Local development](LOCAL_DEVELOPMENT.md) · [Pre-build checks](PREBUILD_VALIDATION.md) · [Testing and evaluation](TESTING_AND_EVALUATION.md) · [Production deployment and rollback](PRODUCTION_DEPLOYMENT.md) |
+| QA and SRE operators | [Canonical source deployment](SOURCE_DEPLOYMENT.md) · [Production operations](PRODUCTION_DEPLOYMENT.md) · [Local development](LOCAL_DEVELOPMENT.md) · [Testing and evaluation](TESTING_AND_EVALUATION.md) |
 | Engineering reviewers | [Final source report](FINAL_SOURCE_HARDENING_20261115.md) · [Earlier continuation report](CONTINUATION_HARDENING_REPORT.md) · [19-task acceptance matrix](CONTINUATION_TASK_MATRIX.md) · [Build handoff](BUILD_AND_TEST_HANDOFF.md) · [Engineering gap register](ENGINEERING_GAP_REGISTER.md) |
 
 ## Data lifecycle and verification
@@ -42,20 +42,19 @@ flowchart LR
 
 A valid receipt confirms **admission**, not completion. A `bound` receipt requires the expected typed entities, current-document-version evidence and authority links. Exact identity lookup uses source authority; similarity never automatically merges identities. Hybrid search may operate lexical-only when dense inference is unavailable, so verify retrieval metadata rather than inferring model execution from returned results.
 
-The [native curated HTTP profile](MANUAL_SOC_INGESTION.md) supports a single documented Splunk/Agentic_SOC record envelope, not arbitrary vendor or batch input. Agentic_SOC remains a separate service and the producer source repository is a read-only integration reference.
+The [native curated HTTP profile](MANUAL_SOC_INGESTION.md) supports the reviewed Splunk Alert, attributed TriageDecision and versioned Case profiles, not arbitrary vendor or batch input. Agentic_SOC remains a separate service and the producer source repository is a read-only integration reference.
 
-## Current qualification status
+## Release qualification
 
-| Gate | State |
+| Gate | State at the derived-record source checkpoint |
 |---|---|
-| CI | Previous source baseline passed; verify current personal-fork CI fixes with a fresh run |
-| Isolated Server 55 source-build QA | **Passed**: app, db, model container; 105 migrations; 17/15 ontology |
-| Synthetic SOC admission and graph | **Passed**: 10/10 preview and bound receipts, canonical identity, typed evidence, exact/context and BM25 |
-| CPU hybrid retrieval | **Functional PASS**: all 10 chunks embedded; dense + BM25 + native reranking completed in 21.04 s; performance remains open |
-| MCP/PAT, Agentic_SOC, time revisions, privacy and hardened production | **Not accepted**: explicit follow-up gates required |
+| Source contracts and CI | Previous qualified revision passed; verify the exact new revision before deployment |
+| Server 55 topology | Existing app, PostgreSQL, proxy, isolated embedding and reranker; NER activation is a planned gate |
+| Derived knowledge | Source contracts implemented; persisted exact-version receipts, Case convergence and live Recon remain acceptance gates |
+| Model quality | Earlier embedding/hybrid evidence is historical; qualify all enabled roles with actual inference |
+| Production | Preserve both existing KBs, source bindings, credentials, data volumes, caches and rollback images; no production sign-off implied |
 
-
-For a genuinely **fresh PostgreSQL test environment**, do not erase the historical QA database or model caches. The current E2E ownership guard allows a specifically named Compose project; creating a second project requires separately adapting/revalidating that guard, or run tests inside new synthetic KBs on an existing verified QA instance without calling the database fresh. Follow [the local handoff](NEXT_APPROVED_BUILD_20261115.md) and record exact Git/image hashes.
+For a fresh disposable lab, use new state volumes and verified ownership guards. For an existing installation, use preserve mode and matched backup/restore checks.
 
 ## Historical records and upstream heritage
 

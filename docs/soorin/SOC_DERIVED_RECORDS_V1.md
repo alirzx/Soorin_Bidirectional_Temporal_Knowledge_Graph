@@ -27,3 +27,7 @@ The adapter emits bounded literal facts on the derived entity. The native render
 Source observation time orders revisions and is carried in the Statements document. The recorded_at timestamp on a persisted graph fact represents the graph write. Use both valid time and knowledge time for the pilot. Verify expansion, shrinkage, empty tails, evidence versions, restored historical membership, and scoped hybrid search on a restored or isolated graph before enabling derived Recon.
 
 Run `python3 -m unittest soorin.tests.contracts.test_soc_derived -v` for hermetic adapter qualification.
+
+## Deployment and acceptance boundary
+
+Use the canonical [isolated source deployment](SOURCE_DEPLOYMENT.md) and retain existing KBs, source bindings, scoped credentials, ontology and graph history. No new TKG migration is required for the derived-record feature revision. Upgrade TKG before the paired SOC release; keep derived delivery and Recon context disabled until the existing Alert path is qualified. Validate synthetic triage attribution, Case expansion/shrinkage, exact-version receipt reconciliation, valid-time and knowledge-time reads, and cross-KB denial. Enable a scoped pilot before wider activation. Source-level tests do not establish production materialization or agent quality.

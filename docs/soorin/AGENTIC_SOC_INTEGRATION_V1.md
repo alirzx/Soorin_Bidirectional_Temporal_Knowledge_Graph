@@ -1,5 +1,7 @@
 # Agentic_SOC integration v1
 
+> Current extension: [SOC Derived Records V1](SOC_DERIVED_RECORDS_V1.md) adds attributed Auto-triage and committed Case revisions to the existing Alert workflow. Follow [canonical source deployment](SOURCE_DEPLOYMENT.md) for upgrades; preserve existing scoped bindings and credentials. Earlier qualification results remain revision-specific.
+
 Status: source-audited against Agentic_SOC main
 `a0a160d1dfbd83304fbb335b8ef8ba871a04cd90`; no live connector deployment.
 The earlier `11cd70c` privacy branch and `19a0cee` main are historical checkpoints.
