@@ -258,6 +258,7 @@ def normalize_llm_payload(
 
     classification = classify_source_record(raw, payload)
     source_record_id = classification.primary_id
+    record_identity = json.dumps((classification.event_type, source_record_id), separators=(",", ":"))
     raw_event_time = _first(raw, "event_time")
     raw_alert_time = _first(raw, "alert_time", "_time", "created_at")
     event_time = raw_event_time or _first(payload, "event_time")
@@ -430,7 +431,7 @@ def normalize_llm_payload(
         if entity is None:
             decision = resolve_identity(IdentityInput(
                 tenant_id, "splunk", source_instance, result.entity_type, result.normalized_value,
-                authoritative, scope, source_scoped_provisional=True,
+                authoritative, scope, source_scoped_provisional=True, unscoped_record=record_identity,
             ))
             entity = CanonicalEntity(
                 decision.canonical_key, result.entity_type, decision.normalized_value,

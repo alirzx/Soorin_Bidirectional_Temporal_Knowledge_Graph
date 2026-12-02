@@ -136,6 +136,20 @@ class SplunkNormalizerTests(unittest.TestCase):
                          {"destination address", "source host", "destination host", "mentions entity", "references indicator"})
         self.assertTrue(all(fact.valid_from == event.event_time for fact in event.facts))
 
+    def test_unscoped_address_does_not_consolidate_across_alerts_in_one_connector(self):
+        def normalize(record_id, network_scope=None):
+            raw = {"alert_row_id": record_id, "_time": "2026-01-01T00:00:00Z",
+                   "src_ip": "10.0.0.1", "network_scope": network_scope}
+            event = normalize_llm_payload(None, tenant_id="t", source_instance="same-connector", raw_record=raw).event
+            return next(entity for entity in event.entities if entity.entity_type == "IPAddress")
+
+        first, second = normalize("a"), normalize("b")
+        self.assertNotEqual(first.entity_id, second.entity_id)
+        self.assertTrue(first.provisional)
+        self.assertEqual(first.attributes["identity_status"], "ambiguous")
+        self.assertEqual(first.entity_id, normalize("a").entity_id)
+        self.assertEqual(normalize("a", "verified-vpc").entity_id, normalize("b", "verified-vpc").entity_id)
+
     def test_display_labels_protect_secrets_and_provisional_identity_is_source_scoped(self):
         from soorin.adapters.utopia.statements_adapter import StatementsAdapter
 

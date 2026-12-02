@@ -193,7 +193,8 @@ def evaluate(label):
             continue
         entities = {e.entity_id: Entity(e.entity_type, e.normalized_value, e.scope) for e in event.entities}
         for eid, value in entities.items():
-            identities[eid].add((item.tenant, item.instance, value))
+            observation = item.record["alert_row_id"] if value.kind == "IPAddress" and value.scope is None else None
+            identities[eid].add((item.tenant, item.instance, value, observation))
         evidence = {item.evidence_id: item.field_path or "record" for item in event.evidence}
         relations = {
             Link(rel.relation_type.casefold().replace("_", " "),

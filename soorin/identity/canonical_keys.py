@@ -31,6 +31,7 @@ class IdentityInput:
     authoritative_id: str | None = None
     scope: str | None = None
     source_scoped_provisional: bool = False
+    unscoped_record: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,7 +49,7 @@ def canonical_key(
     *, tenant_id: str, source_system: str, source_instance: str, entity_type: str,
     authoritative_id: str | None = None, normalized_value: str | None = None,
     scope: str | None = None, provisional: bool = False,
-    source_scoped_provisional: bool = False,
+    source_scoped_provisional: bool = False, observation_record: str | None = None,
 ) -> str:
     tenant = normalize_text(tenant_id).casefold()
     source = normalize_text(source_system).casefold()
@@ -70,6 +71,8 @@ def canonical_key(
     }
     if not authority and source_scoped_provisional:
         payload.update(source_system=source, source_instance=instance, key_version="source-scoped-v2")
+        if observation_record is not None:
+            payload["observation_record"] = observation_record
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     digest = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
     return f"soorin:{etype.casefold()}:{digest}"
@@ -85,7 +88,7 @@ def resolve_identity(item: IdentityInput, *, known_aliases: Iterable[IdentityDec
         key = canonical_key(
             tenant_id=item.tenant_id, source_system=item.source_system, source_instance=item.source_instance,
             entity_type=item.entity_type, normalized_value=normalized, provisional=True,
-            source_scoped_provisional=item.source_scoped_provisional,
+            source_scoped_provisional=item.source_scoped_provisional, observation_record=item.unscoped_record,
         )
         return IdentityDecision(key, normalized, "ambiguous", False, "network-scoped identity is missing scope")
     if authoritative_id:
