@@ -435,3 +435,53 @@ async fn a_bare_name_is_not_a_quote_and_a_deleted_document_keeps_the_name() -> a
     teardown(&pool, &f).await?;
     run
 }
+
+#[tokio::test]
+async fn alias_search_respects_knowledge_time_and_literal_pagination() -> anyhow::Result<()> {
+    let Some(url) = utopia_store::test_db::url() else {
+        return Ok(());
+    };
+    let pool = PgPool::connect(&url).await?;
+    let f = seed(&pool).await?;
+    let result = async {
+        let id = mention(&pool, &f, "Source name").await?.entity_id;
+        let other = mention(&pool, &f, "Another source name").await?.entity_id;
+        let alias = "Historical_100%";
+        let before: chrono::DateTime<chrono::Utc> =
+            sqlx::query_scalar("SELECT now()").fetch_one(&pool).await?;
+        let old = names::record(&pool, f.kb, id, alias, None, None)
+            .await?
+            .unwrap();
+        names::record(&pool, f.kb, other, alias, None, None).await?;
+        let during: chrono::DateTime<chrono::Utc> =
+            sqlx::query_scalar("SELECT now()").fetch_one(&pool).await?;
+        sqlx::query("UPDATE facts SET invalidated_at = now() WHERE id = $1")
+            .bind(old)
+            .execute(&pool)
+            .await?;
+
+        let (future, total) =
+            graph::search_entities(&pool, f.kb, alias, 10, 0, Some(before)).await?;
+        assert!(future.is_empty());
+        assert_eq!(total, 0);
+        let (current, total) = graph::search_entities(&pool, f.kb, alias, 10, 0, None).await?;
+        assert_eq!(total, 1);
+        assert_eq!(current[0].id, other);
+        let (first, total) = graph::search_entities(&pool, f.kb, alias, 1, 0, Some(during)).await?;
+        let (second, next_total) =
+            graph::search_entities(&pool, f.kb, alias, 1, 1, Some(during)).await?;
+        assert_eq!((total, next_total), (2, 2));
+        assert_ne!(first[0].id, second[0].id);
+        assert!([first[0].id, second[0].id].contains(&id));
+        assert_eq!(
+            graph::search_entities(&pool, f.kb, "HistoricalX100", 10, 0, Some(during))
+                .await?
+                .1,
+            0
+        );
+        anyhow::Ok(())
+    }
+    .await;
+    teardown(&pool, &f).await?;
+    result
+}

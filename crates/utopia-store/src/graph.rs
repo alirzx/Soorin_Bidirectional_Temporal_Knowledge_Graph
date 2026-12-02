@@ -2,7 +2,6 @@
 
 use sqlx::PgPool;
 use std::collections::HashMap;
-use std::collections::HashSet;
 use utopia_core::models::{
     ChunkFactView, EntityFact, EntityHistoryEvent, EntityType, EvidenceView, FactQualifier,
     FactReviewItem, GraphChange, GraphEdge, GraphNode, RelationType,
@@ -1255,6 +1254,10 @@ pub async fn add_evidence_located(
 /// `owner`：**只在真的传了时刻时**才绑（#336）。`fact_owner_at` 包住列之后
 /// `facts` 上按主宾的索引就用不上了，而「现在」是每次画图都要走的那条路
 fn node_sql(as_of: Option<usize>, owner: Option<usize>) -> String {
+    node_sql_with_name(as_of, owner, &crate::names::display_value("e", as_of))
+}
+
+fn node_sql_with_name(as_of: Option<usize>, owner: Option<usize>, name: &str) -> String {
     let held = crate::record_axis::facts_held_at("f", as_of);
     // 主宾也跟着倒：三月被合并掉的实体，在二月身上还挂着它自己的那些事实（#336）
     let subject = crate::record_axis::owner_at("f", "subject_id", owner, false);
@@ -1262,7 +1265,7 @@ fn node_sql(as_of: Option<usize>, owner: Option<usize>) -> String {
     // 名字事实不算度数（0041）：每个实体至少有一个名字，数进去所有节点一起变大一号
     let not_name = crate::names::not_a_name("f");
     format!(
-        "SELECT e.id, e.canonical_name AS name, t.key AS type_key,
+        "SELECT e.id, {name} AS name, t.key AS type_key,
         t.label AS type_label,
         coalesce(t.color, '#94a3b8') AS color,
         coalesce(t.shape, 'circle') AS shape,
@@ -1292,16 +1295,16 @@ pub async fn overview(
     at: Option<chrono::DateTime<chrono::Utc>>,
     as_of: Option<chrono::DateTime<chrono::Utc>>,
 ) -> AppResult<(Vec<GraphNode>, Vec<GraphEdge>, i64, i64)> {
-    let nodes: Vec<GraphNode> = sqlx::query_as(&format!(
-        "{} WHERE e.kb_id = $1 AND {visible} ORDER BY degree DESC, e.created_at LIMIT $2",
+    let sql = format!(
+        "{} WHERE e.kb_id = $1 AND {visible} ORDER BY degree DESC, e.created_at, e.id LIMIT $2",
         node_sql(as_of.map(|_| 3), as_of.map(|_| 3)),
         visible = crate::record_axis::entity_visible_at("e", as_of.map(|_| 3)),
-    ))
-    .bind(kb_id)
-    .bind(limit)
-    .bind(as_of)
-    .fetch_all(pool)
-    .await?;
+    );
+    let mut query = sqlx::query_as(&sql).bind(kb_id).bind(limit);
+    if let Some(t) = as_of {
+        query = query.bind(t);
+    }
+    let nodes: Vec<GraphNode> = query.fetch_all(pool).await?;
 
     let ids: Vec<Uuid> = nodes.iter().map(|n| n.id).collect();
     let edges = edges_among(pool, kb_id, &ids, at, as_of).await?;
@@ -1313,29 +1316,33 @@ pub async fn overview(
     //
     // 节点数也跟着倒（#336）：实体的时刻在 `entity_merges` 上，不在实体行上——
     // 三月并掉的那个，在二月既该出现在画布上，也该数进这个总数里
-    let total_nodes: i64 = sqlx::query_scalar(&format!(
+    let count_nodes_sql = format!(
         "SELECT count(*) FROM entities e WHERE e.kb_id = $1 AND {visible}",
         visible = crate::record_axis::entity_visible_at("e", as_of.map(|_| 2)),
-    ))
-    .bind(kb_id)
-    .bind(as_of)
-    .fetch_one(pool)
-    .await?;
-    let total_edges: i64 = sqlx::query_scalar(&format!(
-        // 两边都要 `object_id IS NOT NULL`：数的是**画得出来的边**。派生表拓宽
-        // 之后（0021）字面值结论也住在这张表里，把它们数进来，状态栏报的边数
-        // 就比画布上多——而多出来的那些永远找不到
+    );
+    let mut node_count = sqlx::query_scalar(&count_nodes_sql).bind(kb_id);
+    if let Some(t) = as_of {
+        node_count = node_count.bind(t);
+    }
+    let total_nodes: i64 = node_count.fetch_one(pool).await?;
+    let count_edges_sql = format!(
         "SELECT (SELECT count(*) FROM facts f
-                  WHERE f.kb_id = $1 AND {facts_held} AND f.object_id IS NOT NULL)
+                  WHERE f.kb_id = $1 AND {facts_held} AND f.object_id IS NOT NULL
+                    AND {facts_hold} AND NOT {represented})
               + (SELECT count(*) FROM derived_facts d
-                  WHERE d.kb_id = $1 AND {derived_held} AND d.object_id IS NOT NULL)",
-        facts_held = crate::record_axis::facts_held_at("f", as_of.map(|_| 2)),
-        derived_held = crate::record_axis::derived_held_at("d", as_of.map(|_| 2)),
-    ))
-    .bind(kb_id)
-    .bind(as_of)
-    .fetch_one(pool)
-    .await?;
+                  WHERE d.kb_id = $1 AND {derived_held} AND d.object_id IS NOT NULL
+                    AND {derived_hold})",
+        facts_held = crate::record_axis::facts_held_at("f", as_of.map(|_| 3)),
+        derived_held = crate::record_axis::derived_held_at("d", as_of.map(|_| 3)),
+        facts_hold = crate::world_axis::facts_hold_at("f", 2),
+        derived_hold = crate::world_axis::derived_hold_at("d", 2),
+        represented = represented_by_typed("f", as_of.map(|_| 3), 2),
+    );
+    let mut edge_count = sqlx::query_scalar(&count_edges_sql).bind(kb_id).bind(at);
+    if let Some(t) = as_of {
+        edge_count = edge_count.bind(t);
+    }
+    let total_edges: i64 = edge_count.fetch_one(pool).await?;
     Ok((nodes, edges, total_nodes, total_edges))
 }
 
@@ -1343,12 +1350,14 @@ pub async fn overview(
 /// 绑定算出来的视图）。画布与实体面板据此一条陈述只画一条边——有类型化行就画它，
 /// 标签是属性的名字；没有才画原话。**账本两条都留着**，这里只管画面。
 /// `$f` 换成调用处的表别名
-const REPRESENTED_BY_TYPED: &str = "EXISTS (SELECT 1 FROM typed_fact_sources src
-                    JOIN facts ty ON ty.id = src.fact_id
-                   WHERE src.statement_id = $f.id AND ty.invalidated_at IS NULL)";
-
-fn represented_by_typed(alias: &str) -> String {
-    REPRESENTED_BY_TYPED.replace("$f", alias)
+fn represented_by_typed(alias: &str, as_of: Option<usize>, at: usize) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM typed_fact_sources src
+                 JOIN facts ty ON ty.id = src.fact_id AND ty.kb_id = {alias}.kb_id
+                 WHERE src.statement_id = {alias}.id AND {held} AND {holds})",
+        held = crate::record_axis::facts_held_at("ty", as_of),
+        holds = crate::world_axis::facts_hold_at("ty", at),
+    )
 }
 
 /// 一条类型化行背后那些陈述的原话，去重拼起来（几条陈述可能算出同一行，见 0068）。
@@ -1383,7 +1392,7 @@ async fn edges_among(
     //
     // 断言那一段多算一位 `contested`：有 open 的违规或时态冲突指着它。派生撞断言
     // 时被撞的是 left；right 只是最后一条前提，它本身没有争议
-    let mut edges: Vec<GraphEdge> = sqlx::query_as(&format!(
+    let sql = format!(
         "SELECT f.id, {subject} AS source, {object} AS target,
                 COALESCE(r.key, fact_surface_predicate(f.id)) AS predicate,
                 COALESCE(r.label, fact_surface_predicate(f.id)) AS label,
@@ -1440,11 +1449,12 @@ async fn edges_among(
          WHERE v.kb_id = $1 AND v.kind = 'derived_contradiction' AND {violation_open}
            AND (v.detail->>'subject_id')::uuid = ANY($2)
            AND (v.detail->>'object_id')::uuid = ANY($2)
-           AND {ghost_hold}",
+           AND {ghost_hold}
+         ORDER BY source, target, predicate, id",
         // 世界轴（0022）：三段都从 world_axis 拼，读点上不再手写 NULL 的含义
         facts_hold = crate::world_axis::facts_hold_at("f", 3),
         said_as = said_as("f"),
-        represented = represented_by_typed("f"),
+        represented = represented_by_typed("f", as_of.map(|_| 4), 3),
         derived_hold = crate::world_axis::derived_hold_at("d", 3),
         ghost_hold = crate::world_axis::interval_holds_at(
             "(v.detail->>'valid_from')::timestamptz",
@@ -1460,13 +1470,12 @@ async fn edges_among(
         // 派生边不跟着倒：它们由引擎按当时的断言推出，主宾从来没被合并改写过
         subject = crate::record_axis::owner_at("f", "subject_id", as_of.map(|_| 4), false),
         object = crate::record_axis::owner_at("f", "object_id", as_of.map(|_| 4), true),
-    ))
-    .bind(kb_id)
-    .bind(ids)
-    .bind(at)
-    .bind(as_of)
-    .fetch_all(pool)
-    .await?;
+    );
+    let mut query = sqlx::query_as(&sql).bind(kb_id).bind(ids).bind(at);
+    if let Some(t) = as_of {
+        query = query.bind(t);
+    }
+    let mut edges: Vec<GraphEdge> = query.fetch_all(pool).await?;
     // 边上的属性另一张表（0037），按 id 一次取回补上
     {
         let ids: Vec<Uuid> = edges.iter().map(|x| x.id).collect();
@@ -1490,54 +1499,65 @@ pub async fn neighborhood(
     as_of: Option<chrono::DateTime<chrono::Utc>>,
 ) -> AppResult<(Vec<GraphNode>, Vec<GraphEdge>)> {
     const MAX_NODES: usize = 300;
-    let mut seen: HashSet<Uuid> = HashSet::from([entity_id]);
-    let mut frontier: Vec<Uuid> = vec![entity_id];
-
+    if entity_node_visible(pool, kb_id, entity_id, as_of)
+        .await?
+        .is_none()
+    {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let mut ids = vec![entity_id];
+    let mut frontier = vec![entity_id];
+    let rewind = as_of.map(|_| 6);
+    let neighbors_sql = format!(
+        "WITH touching AS (
+             SELECT CASE WHEN {subject} = ANY($2) THEN {object} ELSE {subject} END AS id
+             FROM facts f
+             WHERE f.kb_id = $1 AND f.object_id IS NOT NULL AND {held} AND {holds}
+               AND ({subject} = ANY($2) OR {object} = ANY($2)) AND NOT {represented}
+             UNION
+             SELECT CASE WHEN d.subject_id = ANY($2) THEN d.object_id ELSE d.subject_id END AS id
+             FROM derived_facts d
+             WHERE d.kb_id = $1 AND d.object_id IS NOT NULL AND {derived_held} AND {derived_holds}
+               AND (d.subject_id = ANY($2) OR d.object_id = ANY($2))
+         )
+         SELECT e.id FROM touching n JOIN entities e ON e.id = n.id AND e.kb_id = $1
+         WHERE e.id <> ALL($3) AND {visible} ORDER BY e.id LIMIT $5",
+        subject = crate::record_axis::owner_at("f", "subject_id", rewind, false),
+        object = crate::record_axis::owner_at("f", "object_id", rewind, true),
+        held = crate::record_axis::facts_held_at("f", rewind),
+        holds = crate::world_axis::facts_hold_at("f", 4),
+        represented = represented_by_typed("f", rewind, 4),
+        derived_held = crate::record_axis::derived_held_at("d", rewind),
+        derived_holds = crate::world_axis::derived_hold_at("d", 4),
+        visible = crate::record_axis::entity_visible_at("e", rewind),
+    );
     for _ in 0..hops.clamp(1, 2) {
-        if frontier.is_empty() || seen.len() >= MAX_NODES {
+        if frontier.is_empty() || ids.len() >= MAX_NODES {
             break;
         }
-        // 铺开也走记录轴：邻居按**当时**的边找，否则回放的图上会长出
-        // 只有今天才连得上的节点
-        let touching: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(&format!(
-            "SELECT {subject}, {object} FROM facts f
-             WHERE f.kb_id = $1 AND {facts_held} AND f.object_id IS NOT NULL
-               AND ({subject} = ANY($2) OR {object} = ANY($2))",
-            facts_held = crate::record_axis::facts_held_at("f", as_of.map(|_| 3)),
-            subject = crate::record_axis::owner_at("f", "subject_id", as_of.map(|_| 3), false),
-            object = crate::record_axis::owner_at("f", "object_id", as_of.map(|_| 3), true),
-        ))
-        .bind(kb_id)
-        .bind(&frontier)
-        .bind(as_of)
-        .fetch_all(pool)
-        .await?;
-
-        let mut next = Vec::new();
-        for (s, o) in touching {
-            for id in [Some(s), o].into_iter().flatten() {
-                if seen.len() >= MAX_NODES {
-                    break;
-                }
-                if seen.insert(id) {
-                    next.push(id);
-                }
-            }
+        let mut query = sqlx::query_scalar(&neighbors_sql)
+            .bind(kb_id)
+            .bind(&frontier)
+            .bind(&ids)
+            .bind(at)
+            .bind((MAX_NODES - ids.len()) as i64);
+        if let Some(t) = as_of {
+            query = query.bind(t);
         }
-        frontier = next;
+        frontier = query.fetch_all(pool).await?;
+        ids.extend(&frontier);
     }
 
-    let ids: Vec<Uuid> = seen.into_iter().collect();
-    let nodes: Vec<GraphNode> = sqlx::query_as(&format!(
-        "{} WHERE e.kb_id = $1 AND e.id = ANY($2) AND {visible}",
+    let sql = format!(
+        "{} WHERE e.kb_id = $1 AND e.id = ANY($2) AND {visible} ORDER BY array_position($2, e.id)",
         node_sql(as_of.map(|_| 3), as_of.map(|_| 3)),
         visible = crate::record_axis::entity_visible_at("e", as_of.map(|_| 3)),
-    ))
-    .bind(kb_id)
-    .bind(&ids)
-    .bind(as_of)
-    .fetch_all(pool)
-    .await?;
+    );
+    let mut query = sqlx::query_as(&sql).bind(kb_id).bind(&ids);
+    if let Some(t) = as_of {
+        query = query.bind(t);
+    }
+    let nodes: Vec<GraphNode> = query.fetch_all(pool).await?;
     let edges = edges_among(pool, kb_id, &ids, at, as_of).await?;
     Ok((nodes, edges))
 }
@@ -1582,46 +1602,71 @@ pub async fn search_entities(
     // 还在，之后才建的不在），度数按当时谁持有事实来数，与回放中的画布一致
     as_of: Option<chrono::DateTime<chrono::Utc>>,
 ) -> AppResult<(Vec<GraphNode>, i64)> {
-    let pattern = format!("%{}%", text.trim());
-    let named = crate::names::has_name_like("e", 2);
-    // 同名的键与召回同一种写法（`resolution` 里 `has_name_in` 的用法）：规整之后小写
-    let exact = vec![crate::resolution::normalize_name(text).to_lowercase()];
-    // 不回放时 SQL 里没有时刻参数，与从前逐字相同；回放时才多绑一个
-    let visible = |param: usize| crate::record_axis::entity_visible_at("e", as_of.map(|_| param));
-    let rewind = as_of.map(|_| 6);
-    let sql = format!(
-        "{} WHERE e.kb_id = $1 AND {visible}
-         AND (e.canonical_name ILIKE $2 OR {named})
-         ORDER BY (lower(e.canonical_name) = ANY($5) OR {same_name}) DESC,
-                  degree DESC, e.canonical_name, e.id LIMIT $3 OFFSET $4",
-        node_sql(rewind, rewind),
-        visible = visible(6),
-        same_name = crate::names::has_name_in("e", 1, 5),
+    let text = text.trim();
+    let pattern = literal_search_pattern(text);
+    let mut exact = vec![crate::resolution::normalize_name(text).to_lowercase()];
+    if let Ok(ip) = text.parse::<std::net::IpAddr>() {
+        let canonical = ip.to_string();
+        if canonical != exact[0] {
+            exact.push(canonical);
+        }
+    }
+    if let Ok(id) = text.parse::<Uuid>() {
+        let canonical = id.to_string();
+        if canonical != exact[0] {
+            exact.push(canonical);
+        }
+    }
+    let rewind = as_of.map(|_| 4);
+    let where_clause = format!(
+        "e.kb_id = $1 AND {visible} AND {matches}",
+        visible = crate::record_axis::entity_visible_at("e", rewind),
+        matches = crate::names::search_condition("e", rewind, Some(2), 3),
     );
-    let mut nodes_query = sqlx::query_as::<_, GraphNode>(&sql)
+    let limit_param = if as_of.is_some() { 5 } else { 4 };
+    let offset_param = limit_param + 1;
+    let sql = format!(
+        "{} WHERE {where_clause}
+         ORDER BY {exact_match} DESC, degree DESC, name, e.id LIMIT ${limit_param} OFFSET ${offset_param}",
+        node_sql(rewind, rewind),
+        exact_match = crate::names::search_condition("e", rewind, None, 3),
+    );
+    let count_sql = format!("SELECT count(*) FROM entities e WHERE {where_clause}");
+    let mut nodes_query = sqlx::query_as(&sql).bind(kb_id).bind(&pattern).bind(&exact);
+    let mut count_query = sqlx::query_scalar(&count_sql)
         .bind(kb_id)
         .bind(&pattern)
-        .bind(limit)
-        .bind(offset)
         .bind(&exact);
     if let Some(t) = as_of {
         nodes_query = nodes_query.bind(t);
-    }
-    let nodes: Vec<GraphNode> = nodes_query.fetch_all(pool).await?;
-    let count_sql = format!(
-        "SELECT count(*) FROM entities e
-          WHERE e.kb_id = $1 AND {visible}
-            AND (e.canonical_name ILIKE $2 OR {named})",
-        visible = visible(3),
-    );
-    let mut count_query = sqlx::query_as::<_, (i64,)>(&count_sql)
-        .bind(kb_id)
-        .bind(&pattern);
-    if let Some(t) = as_of {
         count_query = count_query.bind(t);
     }
-    let (total,) = count_query.fetch_one(pool).await?;
+    let nodes = nodes_query.bind(limit).bind(offset).fetch_all(pool).await?;
+    let total = count_query.fetch_one(pool).await?;
     Ok((nodes, total))
+}
+
+fn literal_search_pattern(text: &str) -> String {
+    let mut pattern = String::from("%");
+    for ch in text.chars() {
+        if matches!(ch, '%' | '_' | '\\') {
+            pattern.push('\\');
+        }
+        pattern.push(ch);
+    }
+    pattern.push('%');
+    pattern
+}
+
+#[cfg(test)]
+mod graph_search_tests {
+    #[test]
+    fn search_pattern_escapes_like_metacharacters() {
+        assert_eq!(
+            super::literal_search_pattern(r"LAB\user_10%"),
+            r"%LAB\\user\_10\%%"
+        );
+    }
 }
 
 /// 一个实体节点本身，不带事实：只想知道它在不在这个库、叫什么的时候用。
@@ -1651,7 +1696,7 @@ async fn entity_node_scoped(
     as_of: Option<chrono::DateTime<chrono::Utc>>,
     visible: bool,
 ) -> AppResult<Option<GraphNode>> {
-    Ok(sqlx::query_as(&format!(
+    let sql = format!(
         "{} WHERE e.kb_id = $1 AND e.id = $2 AND {}",
         node_sql(as_of.map(|_| 3), as_of.map(|_| 3)),
         if visible {
@@ -1659,12 +1704,12 @@ async fn entity_node_scoped(
         } else {
             "true".into()
         }
-    ))
-    .bind(kb_id)
-    .bind(entity_id)
-    .bind(as_of)
-    .fetch_optional(pool)
-    .await?)
+    );
+    let mut query = sqlx::query_as(&sql).bind(kb_id).bind(entity_id);
+    if let Some(t) = as_of {
+        query = query.bind(t);
+    }
+    Ok(query.fetch_optional(pool).await?)
 }
 
 /// 本库人改区间时写下的备注（`fact.time_corrected` 审计记在被改的那一行上，#970）：每个被改
@@ -1775,7 +1820,7 @@ pub async fn entity_detail_bounded(
                 COALESCE(r.label, fact_surface_predicate(f.id)) AS predicate_label,
                 r.id IS NULL AS inferred, r.temporal,
                 CASE WHEN {subject} = $2 THEN {object} ELSE {subject} END AS other_id,
-                o.canonical_name AS other_name, ot.label AS other_type, f.object_value,
+                {other_name} AS other_name, ot.label AS other_type, f.object_value,
                 f.valid_from, f.valid_from_precision, f.valid_to, f.valid_to_precision,
                 {holds_from} AS holds_from, {holds_to} AS holds_to, f.attested_by, f.confidence,
                 (SELECT count(*) FROM fact_evidence fe WHERE fe.fact_id = f.id) AS evidence_count,
@@ -1814,13 +1859,14 @@ pub async fn entity_detail_bounded(
          FROM facts f
          LEFT JOIN relation_types r ON r.id = f.predicate_id
          LEFT JOIN entities o
-           ON o.id = CASE WHEN {subject} = $2 THEN {object} ELSE {subject} END
+           ON o.kb_id = f.kb_id AND o.id = CASE WHEN {subject} = $2 THEN {object} ELSE {subject} END
          LEFT JOIN entity_types ot ON ot.id = o.type_id
          {closer}
          WHERE f.kb_id = $1 AND {facts_held} AND {facts_hold}
            AND NOT {represented}
            AND ({subject} = $2 OR {object} = $2)
            AND {not_name}
+           AND ($3::timestamptz IS NULL OR f.recorded_at <= $3)
          ORDER BY f.valid_from NULLS LAST, f.recorded_at, f.id LIMIT $5",
         targets = TIME_CORRECTED_TARGETS,
         corrected_ends = corrected_ends_sql("f"),
@@ -1832,7 +1878,8 @@ pub async fn entity_detail_bounded(
         ),
         not_name = crate::names::not_a_name("f"),
         said_as = said_as("f"),
-        represented = represented_by_typed("f"),
+        represented = represented_by_typed("f", as_of.map(|_| 3), 4),
+        other_name = crate::names::display_value("o", as_of.map(|_| 3)),
         facts_held = crate::record_axis::facts_held_at("f", as_of.map(|_| 3)),
         facts_hold = crate::world_axis::facts_hold_at("f", 4),
         holds_from = crate::world_axis::facts_holds_from("f"),
@@ -1879,7 +1926,7 @@ pub async fn update_entity(
 ) -> AppResult<(GraphNode, GraphNode)> {
     let before: GraphNode = sqlx::query_as(&format!(
         "{} WHERE e.kb_id = $1 AND e.id = $2 AND e.merged_into IS NULL",
-        node_sql(None, None)
+        node_sql_with_name(None, None, "e.canonical_name")
     ))
     .bind(kb_id)
     .bind(entity_id)
@@ -1962,7 +2009,7 @@ pub async fn update_entity(
 
     let after: GraphNode = sqlx::query_as(&format!(
         "{} WHERE e.kb_id = $1 AND e.id = $2",
-        node_sql(None, None)
+        node_sql_with_name(None, None, "e.canonical_name")
     ))
     .bind(kb_id)
     .bind(entity_id)
@@ -1985,20 +2032,19 @@ pub async fn same_name_peers(
     as_of: Option<chrono::DateTime<chrono::Utc>>,
 ) -> AppResult<Vec<GraphNode>> {
     let visible = crate::record_axis::entity_visible_at("e", as_of.map(|_| 3));
-    sqlx::query_as(&format!(
+    let sql = format!(
         "{} WHERE e.kb_id = $1 AND {visible} AND e.id <> $2
            AND lower(e.canonical_name) = (SELECT lower(canonical_name) FROM entities WHERE id = $2)
          ORDER BY degree DESC LIMIT 10",
         // 度数也倒回当时谁持有事实：合并把事实搬到了目标身上，只按记录轴过滤、
         // 不倒回主宾，被并的那个在合并之前也显示 0（与画布、面板不一致）
         node_sql(as_of.map(|_| 3), as_of.map(|_| 3)),
-    ))
-    .bind(kb_id)
-    .bind(entity_id)
-    .bind(as_of)
-    .fetch_all(pool)
-    .await
-    .map_err(Into::into)
+    );
+    let mut query = sqlx::query_as(&sql).bind(kb_id).bind(entity_id);
+    if let Some(t) = as_of {
+        query = query.bind(t);
+    }
+    Ok(query.fetch_all(pool).await?)
 }
 
 /// 低置信 live 事实（审核页）。
@@ -2370,7 +2416,7 @@ pub async fn entity_history(
         "{EVENTS}
          SELECT * FROM (
          SELECT ev.id AS fact_id, ev.at, ev.kind, ev.direction,
-                COALESCE(r.label, fact_surface_predicate(ev.id)) AS predicate_label, o.canonical_name AS other_name,
+                COALESCE(r.label, fact_surface_predicate(ev.id)) AS predicate_label, {event_name} AS other_name,
                 ev.object_value, ev.valid_from, ev.valid_from_precision,
                 ev.valid_to, ev.valid_to_precision,
                 ev.confidence, act.actor_name, act.action,
@@ -2378,7 +2424,7 @@ pub async fn entity_history(
                 NULL::text AS from_type_label, NULL::text AS to_type_label
          FROM ev
          LEFT JOIN relation_types r ON r.id = ev.predicate_id
-         LEFT JOIN entities o ON o.id = ev.other_id
+         LEFT JOIN entities o ON o.id = ev.other_id AND o.kb_id = $1
          LEFT JOIN LATERAL (
              SELECT u.display_name AS actor_name, a.action
              FROM audit_events a
@@ -2435,20 +2481,22 @@ pub async fn entity_history(
          -- 被合并掉的那一头仍留在 entities 里（revert_merge 要按原路搬回去），
          -- 所以这里拿得到名字；LEFT JOIN 只是防库被清理过
          SELECT NULL::uuid, mg.at, mg.kind, NULL::text,
-                NULL::text, o.canonical_name,
+                NULL::text, {merge_name},
                 NULL::jsonb, NULL::timestamptz, NULL::text,
                 NULL::timestamptz, NULL::text,
                 NULL::real, u.display_name, NULL::text,
                 NULL::uuid, NULL::text, NULL::text,
                 NULL::text, NULL::text
          FROM mg
-         LEFT JOIN entities o ON o.id = mg.other_id
+         LEFT JOIN entities o ON o.id = mg.other_id AND o.kb_id = $1
          LEFT JOIN users u ON u.id = mg.actor_id
          ) x
          -- 改类型与合并那两支没有 fact_id，同一刻的几行只靠它排不出先后（#646）：
          -- 再按种类，最后按整行——两行连整行都一样，谁先谁后看不出差别
          ORDER BY x.at DESC, x.fact_id, x.kind, x::text
-         LIMIT $3 OFFSET $4"
+         LIMIT $3 OFFSET $4",
+        event_name = crate::names::display_at("o", Some("ev.at")),
+        merge_name = crate::names::display_at("o", Some("mg.at")),
     ))
     .bind(kb_id)
     .bind(entity_id)

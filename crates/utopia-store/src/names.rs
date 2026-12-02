@@ -120,15 +120,119 @@ pub fn has_name_in(entity: &str, kb: usize, names: usize) -> String {
     )
 }
 
-/// 查找用：实体 `{entity}` 有一条现行的名字事实 ILIKE 第 `${param}` 个参数。
-pub fn has_name_like(entity: &str, param: usize) -> String {
+pub(crate) const INTERNAL_KEY: &str = "^soorin:[a-z_]+:[0-9a-f]{64}$";
+
+/// Names displayed or searched are scoped to one entity, its KB and the
+/// requested knowledge time. Resolution retains its separate recall rules.
+pub(crate) fn safe_label(value: &str) -> String {
     format!(
-        "EXISTS (SELECT 1 FROM facts nf
-                   JOIN relation_types nr ON nr.id = nf.predicate_id
-                  WHERE nf.subject_id = {entity}.id AND nf.kb_id = {entity}.kb_id
-                    AND nr.builtin AND nr.key = '{KNOWN_AS}'
-                    AND nf.invalidated_at IS NULL
-                    AND nf.object_value->>'value' ILIKE ${param})"
+        "length(btrim({value})) BETWEEN 1 AND 512
+         AND {value} !~* '{INTERNAL_KEY}'
+         AND {value} !~ '[[:cntrl:]]'
+         AND {value} !~* '(^|[^[:alnum:]_])(bearer[[:space:]]+[[:alnum:]_.~+/-]+|(password|passwd|secret|token|access[_ -]?token|api[_ -]?key|authorization|cookie|credentials)[[:space:]]*[:=][[:space:]]*[^[:space:]]|sk-[[:alnum:]_-]{{12,}}|gh[pousr]_[[:alnum:]]{{12,}}|AKIA[[:alnum:]]{{16}}|eyJ[[:alnum:]_-]+[.][[:alnum:]_-]+[.][[:alnum:]_-]+)'
+         AND {value} !~* '://([^/]*@|.*[?#])'"
+    )
+}
+
+fn visible_values(entity: &str, time: Option<&str>) -> String {
+    let owner = crate::record_axis::owner_at_expr("nf", "subject_id", time, false);
+    let held = crate::record_axis::held_at_expr("nf", "recorded_at", time);
+    let evidence_live = time.map_or_else(
+        || "d.deleted_at IS NULL AND c.superseded_at IS NULL".to_owned(),
+        |instant| format!(
+            "d.created_at <= {instant} AND (d.deleted_at IS NULL OR d.deleted_at > {instant})
+             AND c.created_at <= {instant} AND (c.superseded_at IS NULL OR c.superseded_at > {instant})"
+        ),
+    );
+    // Existing SOC snapshots carry labels in evidence-backed structured facts.
+    // Read through those facts so retractions and historical ownership apply.
+    let label = "CASE
+        WHEN nr.builtin AND nr.key = 'known_as' THEN nf.object_value->>'value'
+        WHEN nfe.proposed_predicate = 'soc verdict' THEN 'Triage decision · ' || (nf.object_value->>'value')
+        WHEN nfe.proposed_predicate IN ('soc title', 'soc case number') THEN nf.object_value->>'value'
+        WHEN nfe.proposed_predicate = 'has structured attributes'
+          AND pg_input_is_valid(nf.object_value->>'value', 'jsonb')
+        THEN (nf.object_value->>'value')::jsonb #>> '{searchable_metadata,alert_title}'
+        END";
+    format!(
+        "SELECT {label} AS label, nf.recorded_at,
+                CASE nfe.proposed_predicate
+                    WHEN 'soc title' THEN 0
+                    WHEN 'has structured attributes' THEN 0
+                    WHEN 'soc verdict' THEN 0
+                    WHEN 'soc case number' THEN 1
+                    ELSE 2 END AS priority
+         FROM facts nf
+         LEFT JOIN relation_types nr ON nr.id = nf.predicate_id AND nr.kb_id = nf.kb_id
+         LEFT JOIN LATERAL (
+             SELECT ne.proposed_predicate
+             FROM fact_evidence ne
+             JOIN documents d ON d.id = ne.document_id AND d.kb_id = nf.kb_id
+             JOIN chunks c ON c.id = ne.chunk_id AND c.document_id = d.id
+             WHERE ne.fact_id = nf.id AND d.external_key LIKE 'statements:soorin-soc-v%:%'
+               AND {evidence_live}
+               AND ne.proposed_predicate IN ('soc title','soc case number','soc verdict','has structured attributes')
+             ORDER BY ne.proposed_predicate LIMIT 1
+         ) nfe ON {entity}.canonical_name ~* '{INTERNAL_KEY}' AND nf.predicate_id IS NULL
+         WHERE nf.kb_id = {entity}.kb_id AND {owner} = {entity}.id AND {held}
+           AND nf.object_value IS NOT NULL AND ((nr.builtin AND nr.key = '{KNOWN_AS}') OR nfe.proposed_predicate IS NOT NULL)"
+    )
+}
+
+pub(crate) fn display_value(entity: &str, as_of: Option<usize>) -> String {
+    let time = as_of.map(|n| format!("${n}"));
+    display_at(entity, time.as_deref())
+}
+
+pub(crate) fn display_at(entity: &str, time: Option<&str>) -> String {
+    let values = visible_values(entity, time);
+    let safe = safe_label("v.label");
+    let canonical = format!("{entity}.canonical_name");
+    let fallback = if time.is_none() {
+        format!("WHEN {} THEN {canonical}", safe_label(&canonical))
+    } else {
+        String::new()
+    };
+    format!(
+        "CASE WHEN {entity}.id IS NULL THEN NULL {fallback}
+          ELSE COALESCE(
+              (SELECT v.label FROM ({values}) v WHERE {safe}
+                 ORDER BY v.priority,
+                    NOT pg_input_is_valid(v.label, 'uuid') DESC,
+                    v.recorded_at DESC, v.label
+                 LIMIT 1),
+              'Unnamed entity'
+          ) END"
+    )
+}
+
+pub(crate) fn search_condition(
+    entity: &str,
+    as_of: Option<usize>,
+    pattern: Option<usize>,
+    exact: usize,
+) -> String {
+    let time = as_of.map(|n| format!("${n}"));
+    let values = visible_values(entity, time.as_deref());
+    let label_match = pattern.map_or_else(
+        || format!("lower(v.label) = ANY(${exact})"),
+        |param| format!("v.label ILIKE ${param} OR lower(v.label) = ANY(${exact})"),
+    );
+    let canonical = format!("{entity}.canonical_name");
+    let current_name = if as_of.is_none() {
+        let partial = pattern.map_or_else(String::new, |p| format!(" OR {canonical} ILIKE ${p}"));
+        format!(
+            " OR ({} AND (lower({canonical}) = ANY(${exact}){partial}))
+              OR ({canonical} ~* '{INTERNAL_KEY}' AND lower({canonical}) = ANY(${exact}))",
+            safe_label(&canonical),
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "({entity}.id::text = ANY(${exact}){current_name}
+          OR EXISTS (SELECT 1 FROM ({values}) v WHERE {} AND ({label_match})))",
+        safe_label("v.label"),
     )
 }
 
@@ -147,28 +251,30 @@ pub async fn for_entity(
     entity_id: Uuid,
     as_of: Option<chrono::DateTime<chrono::Utc>>,
 ) -> AppResult<Vec<NameView>> {
-    Ok(sqlx::query_as(&format!(
+    let sql = format!(
         "SELECT f.id AS fact_id, f.object_value->>'value' AS name,
-                lower(f.object_value->>'value') = lower(e.canonical_name) AS canonical,
+                lower(f.object_value->>'value') = lower({display}) AS canonical,
                 f.recorded_at, f.valid_from, f.valid_from_precision, f.valid_to, f.valid_to_precision,
                 ARRAY(SELECT DISTINCT fe.document_id FROM fact_evidence fe
                        WHERE fe.fact_id = f.id AND fe.document_id IS NOT NULL
                        ORDER BY fe.document_id) AS document_ids,
                 (SELECT count(*) FROM fact_evidence fe WHERE fe.fact_id = f.id) AS evidence_count
            FROM facts f
-           JOIN relation_types r ON r.id = f.predicate_id
-           JOIN entities e ON e.id = $2
+           JOIN relation_types r ON r.id = f.predicate_id AND r.kb_id = f.kb_id
+           JOIN entities e ON e.id = $2 AND e.kb_id = $1
           WHERE f.kb_id = $1 AND r.builtin AND r.key = '{KNOWN_AS}'
-            AND {owner} = $2 AND {held}
-          ORDER BY canonical DESC, f.recorded_at",
+            AND {owner} = $2 AND {held} AND {safe}
+          ORDER BY canonical DESC, f.recorded_at, f.id",
         owner = crate::record_axis::owner_at("f", "subject_id", as_of.map(|_| 3), false),
         held = crate::record_axis::facts_held_at("f", as_of.map(|_| 3)),
-    ))
-    .bind(kb_id)
-    .bind(entity_id)
-    .bind(as_of)
-    .fetch_all(pool)
-    .await?)
+        display = display_value("e", as_of.map(|_| 3)),
+        safe = safe_label("f.object_value->>'value'"),
+    );
+    let mut query = sqlx::query_as(&sql).bind(kb_id).bind(entity_id);
+    if let Some(t) = as_of {
+        query = query.bind(t);
+    }
+    Ok(query.fetch_all(pool).await?)
 }
 
 /// 一个刚从原文里读到的别名，别的实体已经在用：把这一对送去裁决（0041 决定 5 的第一步）。

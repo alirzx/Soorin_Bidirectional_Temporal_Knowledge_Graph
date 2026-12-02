@@ -32,11 +32,16 @@
 /// 证不出来——读路径退成逐实体全表扫（9311 实体 × 94683 事实的库上
 /// `graph/overview` 节点查询 61.6s，退化后 4.3s）。
 fn held(alias: &str, since: &str, as_of: Option<usize>) -> String {
-    match as_of {
+    let time = as_of.map(|n| format!("${n}"));
+    held_at_expr(alias, since, time.as_deref())
+}
+
+pub(crate) fn held_at_expr(alias: &str, since: &str, time: Option<&str>) -> String {
+    match time {
         None => format!("{alias}.invalidated_at IS NULL"),
-        Some(param) => format!(
-            "{alias}.{since} <= coalesce(${param}, now()) \
-             AND ({alias}.invalidated_at IS NULL OR {alias}.invalidated_at > coalesce(${param}, now()))"
+        Some(instant) => format!(
+            "{alias}.{since} <= coalesce({instant}, now()) \
+             AND ({alias}.invalidated_at IS NULL OR {alias}.invalidated_at > coalesce({instant}, now()))"
         ),
     }
 }
@@ -141,10 +146,20 @@ pub fn entity_visible_at(alias: &str, as_of: Option<usize>) -> String {
 /// **现在这条路不进函数**：`fact_owner_at` 包住列之后索引就用不上了，而
 /// 「现在」是每一次画图都要走的路。回放才付这个代价——它本来就少见。
 pub fn owner_at(fact_alias: &str, column: &str, as_of: Option<usize>, on_object: bool) -> String {
-    match as_of {
+    let time = as_of.map(|n| format!("${n}"));
+    owner_at_expr(fact_alias, column, time.as_deref(), on_object)
+}
+
+pub(crate) fn owner_at_expr(
+    fact_alias: &str,
+    column: &str,
+    time: Option<&str>,
+    on_object: bool,
+) -> String {
+    match time {
         None => format!("{fact_alias}.{column}"),
-        Some(param) => {
-            format!("fact_owner_at({fact_alias}.id, {fact_alias}.{column}, ${param}, {on_object})")
+        Some(instant) => {
+            format!("fact_owner_at({fact_alias}.id, {fact_alias}.{column}, {instant}, {on_object})")
         }
     }
 }
