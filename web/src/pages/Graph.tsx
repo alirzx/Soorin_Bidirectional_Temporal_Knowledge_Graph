@@ -1920,6 +1920,7 @@ function GraphView({ kbId }: { kbId: string }) {
       {(selected || exiting) && kb && (
         <EntityPanel
           kbId={kb.id}
+          validAt={timeT}
           entityId={(selected ?? exiting)!}
           exiting={!selected}
           intent={panelIntentRef}
@@ -2895,6 +2896,7 @@ function ContestedChip({
 function EntityPanel({
   kbId,
   entityId,
+  validAt,
   exiting,
   intent,
   onClose,
@@ -2906,6 +2908,7 @@ function EntityPanel({
 }: {
   kbId: string;
   entityId: string;
+  validAt: number | null;
   /** 正在演退场：还挂在 DOM 上，但已经不接受点击 */
   exiting: boolean;
   /** 打开时停在哪一档、展开哪一行；读一次就清掉 */
@@ -2994,10 +2997,9 @@ function EntityPanel({
      节尾的「N past」里——Wikidata 把历史值留在同一列表里靠结束时间区分，是同一个道理 */
   const sections = useMemo(() => {
     const all = detail.data?.facts ?? [];
-    const nowIso = new Date().toISOString();
-    const current = (f: EntityFact) =>
-      (!f.holds_from || f.holds_from <= nowIso) &&
-      (!f.holds_to || f.holds_to > nowIso);
+    const current = (f: EntityFact) => validAt === null ||
+      ((!f.holds_from || Date.parse(f.holds_from) <= validAt) &&
+       (!f.holds_to || Date.parse(f.holds_to) > validAt));
     const order = (a: EntityFact, b: EntityFact) =>
       // 按**看到的那个写法**排序，不然 `worksFor` 与 `accessTo` 的先后
       // 跟屏幕上读到的 “works for” / “access to” 对不上
@@ -3013,7 +3015,7 @@ function EntityPanel({
       };
     };
     return { out: split("out"), in: split("in") };
-  }, [detail.data]);
+  }, [detail.data, validAt]);
 
   return (
     <div
