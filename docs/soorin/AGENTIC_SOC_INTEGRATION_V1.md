@@ -1,5 +1,8 @@
 # Agentic_SOC integration v1
 
+
+The [graph quality qualification report](SOC_GRAPH_QUALITY_SEARCH_V1.md) documents source roles, temporal name lookup, global graph search, and the offline audit.
+
 > Current extension: [SOC Derived Records V1](SOC_DERIVED_RECORDS_V1.md) adds attributed Auto-triage and committed Case revisions to the existing Alert workflow. Follow [canonical source deployment](SOURCE_DEPLOYMENT.md) for upgrades; preserve existing scoped bindings and credentials. Earlier qualification results remain revision-specific.
 
 Status: source-audited against Agentic_SOC main
