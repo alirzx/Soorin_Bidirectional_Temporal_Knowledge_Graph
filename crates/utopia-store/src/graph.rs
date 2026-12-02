@@ -1336,7 +1336,7 @@ pub async fn overview(
         derived_held = crate::record_axis::derived_held_at("d", as_of.map(|_| 3)),
         facts_hold = crate::world_axis::facts_hold_at("f", 2),
         derived_hold = crate::world_axis::derived_hold_at("d", 2),
-        represented = represented_by_typed("f", as_of.map(|_| 3), 2),
+        represented = represented_by_typed("f", as_of.map(|_| 3)),
     );
     let mut edge_count = sqlx::query_scalar(&count_edges_sql).bind(kb_id).bind(at);
     if let Some(t) = as_of {
@@ -1350,13 +1350,14 @@ pub async fn overview(
 /// 绑定算出来的视图）。画布与实体面板据此一条陈述只画一条边——有类型化行就画它，
 /// 标签是属性的名字；没有才画原话。**账本两条都留着**，这里只管画面。
 /// `$f` 换成调用处的表别名
-fn represented_by_typed(alias: &str, as_of: Option<usize>, at: usize) -> String {
+// The accepted typed interval replaces its source at that record snapshot.
+// Outside the corrected interval the source must not reappear as an open edge.
+fn represented_by_typed(alias: &str, as_of: Option<usize>) -> String {
     format!(
         "EXISTS (SELECT 1 FROM typed_fact_sources src
                  JOIN facts ty ON ty.id = src.fact_id AND ty.kb_id = {alias}.kb_id
-                 WHERE src.statement_id = {alias}.id AND {held} AND {holds})",
+                 WHERE src.statement_id = {alias}.id AND {held})",
         held = crate::record_axis::facts_held_at("ty", as_of),
-        holds = crate::world_axis::facts_hold_at("ty", at),
     )
 }
 
@@ -1454,7 +1455,7 @@ async fn edges_among(
         // 世界轴（0022）：三段都从 world_axis 拼，读点上不再手写 NULL 的含义
         facts_hold = crate::world_axis::facts_hold_at("f", 3),
         said_as = said_as("f"),
-        represented = represented_by_typed("f", as_of.map(|_| 4), 3),
+        represented = represented_by_typed("f", as_of.map(|_| 4)),
         derived_hold = crate::world_axis::derived_hold_at("d", 3),
         ghost_hold = crate::world_axis::interval_holds_at(
             "(v.detail->>'valid_from')::timestamptz",
@@ -1526,7 +1527,7 @@ pub async fn neighborhood(
         object = crate::record_axis::owner_at("f", "object_id", rewind, true),
         held = crate::record_axis::facts_held_at("f", rewind),
         holds = crate::world_axis::facts_hold_at("f", 4),
-        represented = represented_by_typed("f", rewind, 4),
+        represented = represented_by_typed("f", rewind),
         derived_held = crate::record_axis::derived_held_at("d", rewind),
         derived_holds = crate::world_axis::derived_hold_at("d", 4),
         visible = crate::record_axis::entity_visible_at("e", rewind),
@@ -1878,7 +1879,7 @@ pub async fn entity_detail_bounded(
         ),
         not_name = crate::names::not_a_name("f"),
         said_as = said_as("f"),
-        represented = represented_by_typed("f", as_of.map(|_| 3), 4),
+        represented = represented_by_typed("f", as_of.map(|_| 3)),
         other_name = crate::names::display_value("o", as_of.map(|_| 3)),
         facts_held = crate::record_axis::facts_held_at("f", as_of.map(|_| 3)),
         facts_hold = crate::world_axis::facts_hold_at("f", 4),
