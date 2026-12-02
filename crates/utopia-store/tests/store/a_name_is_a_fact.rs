@@ -485,3 +485,40 @@ async fn alias_search_respects_knowledge_time_and_literal_pagination() -> anyhow
     teardown(&pool, &f).await?;
     result
 }
+
+#[tokio::test]
+async fn legacy_names_rewind_without_exposing_a_later_name_or_internal_key() -> anyhow::Result<()> {
+    let Some(url) = utopia_store::test_db::url() else {
+        return Ok(());
+    };
+    let pool = PgPool::connect(&url).await?;
+    let f = seed(&pool).await?;
+    let result = async {
+        let ordinary = Uuid::now_v7();
+        let soc = Uuid::now_v7();
+        let internal = format!("soorin:alert:{}", "a".repeat(64));
+        sqlx::query("INSERT INTO entities(id,kb_id,canonical_name) VALUES ($1,$3,'Legacy person'),($2,$3,$4)")
+            .bind(ordinary).bind(soc).bind(f.kb).bind(&internal).execute(&pool).await?;
+        let before = sqlx::query_scalar("SELECT now()").fetch_one(&pool).await?;
+        for term in ["Legacy person", "gacy per"] {
+            let (rows, total) = graph::search_entities(&pool, f.kb, term, 10, 0, Some(before)).await?;
+            assert_eq!(total, 1);
+            assert_eq!((rows[0].id, rows[0].name.as_str()), (ordinary, "Legacy person"));
+        }
+        let historic = graph::entity_node(&pool, f.kb, soc, Some(before)).await?.unwrap();
+        assert_eq!(historic.name, "Unnamed entity");
+        names::record(&pool, f.kb, soc, "Trusted alert alias", None, None).await?;
+        // Simulate the canonical projection following a later recorded name.
+        names::record(&pool, f.kb, ordinary, "Modern person", None, None).await?;
+        sqlx::query("UPDATE entities SET canonical_name='Modern person' WHERE id=$1")
+            .bind(ordinary).execute(&pool).await?;
+        for future in ["Modern", "Trusted alert alias"] {
+            assert_eq!(graph::search_entities(&pool, f.kb, future, 10, 0, Some(before)).await?.1, 0);
+        }
+        let after = sqlx::query_scalar("SELECT now()").fetch_one(&pool).await?;
+        assert_eq!(graph::entity_node(&pool, f.kb, soc, Some(after)).await?.unwrap().name, "Trusted alert alias");
+        anyhow::Ok(())
+    }.await;
+    teardown(&pool, &f).await?;
+    result
+}

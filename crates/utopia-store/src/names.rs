@@ -190,6 +190,23 @@ fn visible_values(entity: &str, time: Option<&str>) -> String {
     )
 }
 
+// Before name facts existed, some entities only had a creation-time name.
+// Once a name history exists, its record clock is authoritative, even if all
+// its rows are future or retracted at the requested instant.
+fn canonical_visible(entity: &str, time: Option<&str>) -> String {
+    let safe = safe_label(&format!("{entity}.canonical_name"));
+    let Some(instant) = time else { return safe };
+    let owner = crate::record_axis::owner_at_expr("h", "subject_id", time, false);
+    format!(
+        "({safe}) AND {entity}.created_at <= {instant}
+         AND NOT EXISTS (
+             SELECT 1 FROM facts h JOIN relation_types r ON r.id = h.predicate_id
+             WHERE h.kb_id = {entity}.kb_id AND r.builtin AND r.key = '{KNOWN_AS}'
+               AND (h.subject_id = {entity}.id OR {owner} = {entity}.id)
+         )"
+    )
+}
+
 pub(crate) fn display_value(entity: &str, as_of: Option<usize>) -> String {
     let time = as_of.map(|n| format!("${n}"));
     display_at(entity, time.as_deref())
@@ -199,13 +216,9 @@ pub(crate) fn display_at(entity: &str, time: Option<&str>) -> String {
     let values = visible_values(entity, time);
     let safe = safe_label("v.label");
     let canonical = format!("{entity}.canonical_name");
-    let fallback = if time.is_none() {
-        format!("WHEN {} THEN {canonical}", safe_label(&canonical))
-    } else {
-        String::new()
-    };
+    let visible = canonical_visible(entity, time);
     format!(
-        "CASE WHEN {entity}.id IS NULL THEN NULL {fallback}
+        "CASE WHEN {entity}.id IS NULL THEN NULL WHEN {visible} THEN {canonical}
           ELSE COALESCE(
               (SELECT v.label FROM ({values}) v WHERE {safe}
                  ORDER BY v.priority,
@@ -225,19 +238,18 @@ pub(crate) fn matching_names(as_of: Option<usize>) -> String {
     let held = crate::record_axis::facts_held_at("nf", as_of);
     let evidence_live = name_evidence_visible(time.as_deref());
     let safe = safe_label("v.label");
-    let canonical = if as_of.is_none() {
-        format!(
-            "UNION ALL SELECT e.id, lower(e.canonical_name) = ANY($3) FROM entities e
-              WHERE e.kb_id = $1 AND
-                CASE WHEN lower(e.canonical_name) = ANY($3) AND e.canonical_name ~* '{INTERNAL_KEY}'
-                     THEN true
-                     WHEN e.canonical_name ILIKE $2 OR lower(e.canonical_name) = ANY($3)
-                     THEN {} ELSE false END",
-            safe_label("e.canonical_name"),
-        )
+    let internal_lookup = if as_of.is_none() {
+        format!("WHEN lower(e.canonical_name) = ANY($3) AND e.canonical_name ~* '{INTERNAL_KEY}' THEN true")
     } else {
         String::new()
     };
+    let visible = canonical_visible("e", time.as_deref());
+    let canonical = format!(
+        "UNION ALL SELECT e.id, lower(e.canonical_name) = ANY($3) FROM entities e
+          WHERE e.kb_id = $1 AND CASE {internal_lookup}
+                WHEN e.canonical_name ILIKE $2 OR lower(e.canonical_name) = ANY($3)
+                THEN {visible} ELSE false END"
+    );
     format!(
         "matching AS (
             SELECT hits.id, bool_or(hits.exact) AS exact FROM (
