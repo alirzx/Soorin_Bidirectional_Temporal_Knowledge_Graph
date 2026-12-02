@@ -120,6 +120,14 @@ class StatementsAdapter:
                 None, subject, "supported by", evidence_entity, None, qualifiers,
                 evidence.observed_at or event.event_time, None,
             ])
+            # Field citations carry the same compact manifest as the native
+            # renderer. The record evidence keeps its established projection.
+            if evidence.evidence_id.startswith("splunk-field:"):
+                statements.append([
+                    None, evidence_entity, "has evidence metadata", None, _literal(evidence.to_dict()),
+                    qualifiers, evidence.observed_at or event.event_time, None,
+                ])
+                continue
             evidence_literals = {
                 "has evidence id": evidence.evidence_id,
                 "has source system": evidence.source_system or event.source_system,

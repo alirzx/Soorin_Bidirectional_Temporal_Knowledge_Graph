@@ -45,6 +45,11 @@ class E2EValidationTests(unittest.TestCase):
         statement, = [item for item in published["s"] if item[2] == "involves user"]
         self.assertEqual(statement[3], user.entity_id)
         self.assertEqual(json.loads(statement[5]["evidence_ids"]), list(link.evidence_ids))
+        manifests = [json.loads(item[4]) for item in published["s"] if item[2] == "has evidence metadata"]
+        self.assertTrue(any(
+            item["evidence_id"] in link.evidence_ids and item["field_path"] == "llm_payload.alert_fields.user"
+            for item in manifests
+        ))
 
     def test_offline_report_is_machine_readable_and_truthful(self):
         args = argparse.Namespace(

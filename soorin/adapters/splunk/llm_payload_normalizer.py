@@ -536,7 +536,8 @@ def normalize_llm_payload(
         checksum=hashlib.sha256(json.dumps(evidence_content, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest(),
     )
     provenance = tuple(
-        replace(evidence, evidence_id=field_id, field_path=path, source_uri=None, checksum=None)
+        replace(evidence, evidence_id=field_id, field_path=path, source_uri=None,
+                checksum=None, source_event_ids=())
         for path, field_id in sorted(field_evidence.items())
     )
     source_references = tuple(dict.fromkeys(identifier for identifier in (
