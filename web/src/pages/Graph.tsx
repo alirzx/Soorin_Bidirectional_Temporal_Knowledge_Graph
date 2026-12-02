@@ -315,18 +315,12 @@ function GraphView({ kbId }: { kbId: string }) {
     setSelected(null);
     window.setTimeout(() => setExiting(null), 170);
   }, []);
-  /** null = 全时段；数值 = as-of 时刻(ms)。
-      默认 as-of 今天：时态平台的图谱默认呈现"现在的世界"，
-      已闭合的事实不该与现行事实无差别并列（All time 是显式选择） */
-  /* 时间轴。URL 里带了就用它：`all` = 全时段，否则按 YYYY-MM-DD 解析
-     （与数据的 day 级精度一致，也比一串毫秒好读） */
+  // `at` is valid time. Share the full instant so time links preserve event precision.
+  const [nowAtMount] = useState(Date.now);
   const [timeT, setTimeT] = useState<number | null>(() => {
     if (search.at === "all") return null;
-    if (search.at) {
-      const t = Date.parse(search.at);
-      if (!Number.isNaN(t)) return t;
-    }
-    return Date.now();
+    const instant = search.at ? Date.parse(search.at) : NaN;
+    return Number.isFinite(instant) ? instant : nowAtMount;
   });
   const [activeCount, setActiveCount] = useState(0);
   const [stabilizing, setStabilizing] = useState(false);
@@ -338,14 +332,8 @@ function GraphView({ kbId }: { kbId: string }) {
      播放中整段跳过——每帧写一次 URL 是灾难 */
   useEffect(() => {
     if (playing) return;
-    const at =
-      timeT === null
-        ? "all"
-        : // 停在「现在」就不写。否则每次打开都在地址栏拖一串今天的日期，
-          // 而那本来就是默认值
-          Math.abs(timeT - Date.now()) < DAY_MS
-          ? undefined
-          : new Date(timeT).toISOString().slice(0, 10);
+    const at = timeT === null ? "all"
+      : timeT === nowAtMount ? undefined : new Date(timeT).toISOString();
     const next = {
       entity: selected ?? undefined,
       focus: focusEntity ?? undefined,
@@ -367,6 +355,7 @@ function GraphView({ kbId }: { kbId: string }) {
     selected,
     focusEntity,
     timeT,
+    nowAtMount,
     playing,
     search.entity,
     search.focus,
@@ -383,16 +372,12 @@ function GraphView({ kbId }: { kbId: string }) {
     setFocusEntity((cur) => (cur === f ? cur : f));
   }, [search.entity, search.focus]);
   useEffect(() => {
-    if (!search.at) return;
     if (search.at === "all") setTimeT(null);
     else {
-      const moment = Date.parse(search.at);
-      if (Number.isFinite(moment)) {
-        setTimeT((previous) => previous !== null &&
-          new Date(previous).toISOString().slice(0, 10) === search.at ? previous : moment);
-      }
+      const moment = search.at ? Date.parse(search.at) : NaN;
+      setTimeT(Number.isFinite(moment) ? moment : nowAtMount);
     }
-  }, [search.at]);
+  }, [search.at, nowAtMount]);
   /* 布局模式：force = FA2 斥力；circular = 圆环；pack = 按类型圆填充聚簇 */
   type LayoutMode = "force" | "circular" | "pack";
   const [layoutMode, setLayoutMode] = useState<LayoutMode>("force");
@@ -437,8 +422,12 @@ function GraphView({ kbId }: { kbId: string }) {
       : api.graphOverview(kb!.id, nodeBudget, snapshotAt, signal),
     enabled: !!kb && !!snapshotAt && timeT !== null && !playing,
   });
-  const atSnapshot = timeT !== null && snapshotAt === new Date(timeT).toISOString();
-  const data = !playing && atSnapshot && snapshot.isSuccess ? snapshot : allTime;
+  const wantsSnapshot = timeT !== null && !playing;
+  const waitingForSnapshot = wantsSnapshot && snapshotAt !== new Date(timeT).toISOString();
+  const graphQuery = wantsSnapshot ? snapshot : allTime;
+  const data = waitingForSnapshot
+    ? { data: undefined, isPending: true, isError: false, isSuccess: false }
+    : { ...graphQuery, data: graphQuery.isError ? undefined : graphQuery.data };
 
   const candidates = useInfiniteQuery({
     queryKey: ["entitySearch", kb?.id, searchQ],
@@ -448,6 +437,13 @@ function GraphView({ kbId }: { kbId: string }) {
     enabled: !!kb && searchQ.length > 0 && searchInput.trim() === searchQ,
   });
   const searchHits = useMemo(() => orderedUniqueEntities(candidates.data?.pages ?? []), [candidates.data]);
+  const repeatedNames = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const entity of searchHits) {
+      counts.set(entity.name, (counts.get(entity.name) ?? 0) + 1);
+    }
+    return counts;
+  }, [searchHits]);
   const searchTotal = candidates.data?.pages.at(-1)?.total ?? 0;
   const searchReady = searchInput.trim() === searchQ;
 
@@ -1379,7 +1375,7 @@ function GraphView({ kbId }: { kbId: string }) {
   if (!kb)
     return <div className="p-8 text-body text-ink-2">{S.nav.loading}</div>;
 
-  const empty = data.isSuccess && data.data.nodes.length === 0;
+  const empty = data.isSuccess && data.data?.nodes.length === 0;
   const nodeCount = data.data?.nodes.length ?? 0;
   const edgeCount = data.data?.edges.length ?? 0;
   // 库里一共有多少。**与画上去的不是一回事**——邻域视图没有总数（它本来就只
@@ -1422,6 +1418,14 @@ function GraphView({ kbId }: { kbId: string }) {
                 if (e.key === "Escape") {
                   setSearchInput("");
                   searchResultsRef.current?.parentElement?.querySelector("input")?.focus();
+                } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                  const buttons = Array.from(e.currentTarget.querySelectorAll<HTMLButtonElement>("button:not(:disabled)"));
+                  const position = buttons.indexOf(document.activeElement as HTMLButtonElement);
+                  const index = position + (e.key === "ArrowDown" ? 1 : -1);
+                  if (buttons[index]) {
+                    e.preventDefault();
+                    buttons[index].focus();
+                  }
                 }
               }}
             >
@@ -1445,6 +1449,11 @@ function GraphView({ kbId }: { kbId: string }) {
                         {c.disambiguator && c.disambiguator !== c.type_label && (
                           <span className="min-w-0 max-w-[40%] shrink-[4] truncate text-small text-ink-2">
                             · {c.disambiguator}
+                          </span>
+                        )}
+                        {(repeatedNames.get(c.name) ?? 0) > 1 && (
+                          <span className="shrink-0 text-fine text-ink-2" title={c.id}>
+                            {c.id.slice(-8)}
                           </span>
                         )}
                       </span>
@@ -1693,7 +1702,7 @@ function GraphView({ kbId }: { kbId: string }) {
               一个上万实体的库右上角永远写着 150 */}
           {/* 图还没到就一个字都不写。**「0 entities · 0 facts」是个结论**，
               而此刻只是还不知道——旁边正转着圈，两句话摆在一起是自相矛盾的 */}
-          {data.isPending ? null : capped ? (
+          {playing ? S.graph.snapshotPlayback : !data.isSuccess ? null : capped ? (
             <span title={S.graph.cappedHint(nodeCount, totalNodes)}>
               {/* **事实也用「已画 / 共」的口径**：从前这里给的是库里的总数，
                   而实体给的是「画了多少 / 共多少」——同一句话里两套口径，
@@ -1720,7 +1729,7 @@ function GraphView({ kbId }: { kbId: string }) {
               当前缀时它一出现就把整块撑宽，而这一块是靠右的——
               于是每次重新布局，左边的档位按钮都会被挤着跳一下。
               自己占一行，第一行的宽度就不再随它变 */}
-          {focusEntity && data.isSuccess && (connectedAlerts > 0 || neighborhoodCapped) && (
+          {!playing && focusEntity && data.isSuccess && (connectedAlerts > 0 || neighborhoodCapped) && (
             <div className="text-fine text-ink-2">
               {connectedAlerts > 0 && S.graph.loadedConnectedAlerts(connectedAlerts)}
               {connectedAlerts > 0 && neighborhoodCapped ? " · " : ""}
@@ -1856,7 +1865,21 @@ function GraphView({ kbId }: { kbId: string }) {
           那团东西，所以这一层是盖上去的转圈，不是把整块换掉。
           与空状态分开：空状态是一句"接下来做什么"的结论，这个圈是过程，
           两者长得一样就会被读成同一件事 */}
-      {data.isPending && <CanvasLoading />}
+      {data.isPending && (
+        <div role="status" aria-label={wantsSnapshot ? S.graph.snapshotLoading : S.nav.loading}>
+          <CanvasLoading />
+        </div>
+      )}
+      {data.isError && (
+        <div className="absolute inset-0 grid place-items-center pb-20 pointer-events-none">
+          <div className="glass-strong pointer-events-auto rounded-overlay border border-line p-4 text-small text-ink">
+            <p role="alert">{wantsSnapshot ? S.graph.snapshotFailed : S.graph.graphLoadFailed}</p>
+            <Button className="mt-2" size="sm" onClick={() => graphQuery.refetch()}>
+              {S.graph.snapshotRetry}
+            </Button>
+          </div>
+        </div>
+      )}
 
       {/* pb 把这块从几何正中抬起 40px：视觉重心比几何中心略高一点，
           正居中的短文字块看上去总是偏下 */}
