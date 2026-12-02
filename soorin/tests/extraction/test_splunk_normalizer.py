@@ -136,6 +136,19 @@ class SplunkNormalizerTests(unittest.TestCase):
                          {"destination address", "source host", "destination host", "mentions entity", "references indicator"})
         self.assertTrue(all(fact.valid_from == event.event_time for fact in event.facts))
 
+    def test_equivalent_scope_spellings_share_identity_and_retain_both_roles(self):
+        event = normalize_llm_payload(None, tenant_id="t", source_instance="s", raw_record={
+            "alert_row_id": "scope-case", "_time": "2026-01-01T00:00:00Z",
+            "src_ip": "192.0.2.1", "dst_ip": "192.0.2.1",
+            "network_scopes": {"src_ip": "VPC-A", "dst_ip": "vpc-a"},
+        }).event
+        address, = [entity for entity in event.entities if entity.entity_type == "IPAddress"]
+        source, = [relation for relation in event.relations if relation.relation_type == "ORIGINATED_FROM"]
+        destination, = [fact for fact in event.facts if fact.predicate == "destination address"]
+        self.assertEqual(address.scope, "vpc-a")
+        self.assertEqual(source.object_entity_id, address.entity_id)
+        self.assertEqual(destination.object_entity_id, address.entity_id)
+
     def test_unscoped_address_does_not_consolidate_across_alerts_in_one_connector(self):
         def normalize(record_id, network_scope=None):
             raw = {"alert_row_id": record_id, "_time": "2026-01-01T00:00:00Z",

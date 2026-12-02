@@ -8,6 +8,42 @@ The old UserAccount failure did not reproduce on the original baseline. The new 
 
 The feature branch contains separate checkpoints for source observations, receipt compatibility, graph reads, web search, snapshot audit, evaluation, and qualification. Use `git log --oneline 0886afd..HEAD` and `git diff --name-status 0886afd..HEAD` for the exact commits and paths. No workflow triggers, deployment manifests, migrations, production volumes, or Agentic SOC files were changed.
 
+<details>
+<summary>Changed files</summary>
+
+~~~text
+crates/utopia-server/src/api/soc_curated.rs
+crates/utopia-server/src/api/soc_ingestion.rs
+crates/utopia-server/src/api/soc_runtime_tests.rs
+crates/utopia-store/src/graph.rs
+crates/utopia-store/src/names.rs
+crates/utopia-store/src/record_axis.rs
+crates/utopia-store/tests/store/a_name_is_a_fact.rs
+docs/soorin/AGENTIC_SOC_INTEGRATION_V1.md
+docs/soorin/SOC_GRAPH_QUALITY_SEARCH_V1.md
+soorin/adapters/splunk/llm_payload_normalizer.py
+soorin/adapters/utopia/statements_adapter.py
+soorin/contracts/storage_policy.py
+soorin/evaluation/graph_quality_datasets.py
+soorin/evaluation/graph_snapshot_audit.py
+soorin/extraction/deterministic.py
+soorin/extraction/soc_entities.py
+soorin/identity/canonical_keys.py
+soorin/tests/evaluation/test_e2e_validation.py
+soorin/tests/evaluation/test_graph_quality_datasets.py
+soorin/tests/evaluation/test_graph_snapshot_audit.py
+soorin/tests/extraction/test_splunk_normalizer.py
+web/src/api.ts
+web/src/i18n/en.ts
+web/src/i18n/zh.ts
+web/src/pages/EntityHistory.tsx
+web/src/pages/Graph.test.ts
+web/src/pages/Graph.tsx
+web/src/pages/graphEntitySearch.ts
+~~~
+
+</details>
+
 ## Source and ontology
 
 | Input | Graph projection |
@@ -23,7 +59,7 @@ The feature branch contains separate checkpoints for source observations, receip
 
 The reviewed ontology still contains the original relation types. Open statements retain evidence and validity times. They require a separate ontology review before they can be treated as typed predicates. The normalizer makes no Host-to-IP ownership inference or artificial inverse. A role can have multiple supporting paths, and an identical address can play two distinct roles in one record. When raw and enriched values conflict for a source role, the raw observation wins and the record carries a category warning. Source occurrence, source revision, delivery, and knowledge times remain separate.
 
-Provisional identity v2 is opt-in for the curated extractor. It includes tenant, source system and source instance. Explicit routing scope distinguishes IP observations within a source. Missing scope puts an address in an ambiguous, record-specific identity, stable across revisions and replay of that record. Scoped addresses can join across records that have the same supplied scope and source. An IP identity carries no claim of persistent Host identity, ownership, DHCP assignment, or NAT correspondence. Authoritative keys and existing resolution defaults are preserved. Pre-upgrade provisional keys can coexist with new keys pending audited reconciliation.
+Provisional identity v2 is opt-in for the curated extractor. It includes tenant, source system and source instance. Explicit routing scope distinguishes IP observations within a source. Scope spelling is normalized before entity grouping and key generation so equivalent spellings preserve both roles under one identity. Missing scope puts an address in an ambiguous, record-specific identity, stable across revisions and replay of that record. Scoped addresses can join across records that have the same supplied scope and source. An IP identity carries no claim of persistent Host identity, ownership, DHCP assignment, or NAT correspondence. Authoritative keys and existing resolution defaults are preserved. Pre-upgrade provisional keys can coexist with new keys pending audited reconciliation.
 
 The authenticated curated route can reuse a previous receipt using the original Splunk digest, source, KB, event key, profile, source revision, and acceptance-run boundary. Exact canonical matches take precedence. Ambiguous source-proof matches fail closed. Native canonical-event callers retain canonical checksum admission. The historical receipt payload and exact document-version reconciliation paths stay intact. The compatibility path relies on original record-proof evidence present in the stored payload.
 
@@ -47,7 +83,7 @@ Search works from both the overview and focused neighborhoods. It uses existing 
 | BUG-06 | Load More raised the backend-capped limit. `api.ts` and `graphEntitySearch.ts` advance the existing offset. | Vitest passed 125 same-title results across seven requests with stable UUIDs and duplicate suppression. PASS. | Live query latency and concurrent-write pagination deferred. |
 | BUG-07 | The generic IP relation mapped source and destination to one predicate. Splunk extraction now uses field roles. | A and B role and evidence ground truth passed. PASS. | Destination stays open pending ontology review. |
 | BUG-08 | Regex mentions inherited the generic origin edge. Extraction uses mentioned and IOC roles. | A/B/E and the direct source-role regressions passed. PASS. | Historical bad edges remain visible for an approved audit. |
-| BUG-09 | Provisional keys omitted source namespace. `canonical_keys.py` adds the curated opt-in namespace and record-scoped unresolved addresses. | Scoped shared-IP, cross-namespace, unscoped replay and false-merge assertions passed. PASS. | Historical candidates can coexist until reviewed. |
+| BUG-09 | Provisional keys omitted source namespace. `canonical_keys.py` adds the curated opt-in namespace and record-scoped unresolved addresses. | Equivalent scope spellings, scoped shared-IP, cross-namespace, unscoped replay and false-merge assertions passed. PASS. | Historical candidates can coexist until reviewed. |
 | BUG-10 | The enriched mapping overrode raw input. The normalizer separates source layers and records conflicts. | Conflicting timestamps and raw IP/Host test passed. PASS. | SOC must identify which freeze fields come from authoritative producer data. |
 | BUG-11 | Degree counted fact rows. `graphEntitySearch.ts` counts distinct loaded Alert UUIDs with the graph's time and derived filters. | Hub C and frontend inverse/duplicate/blocked/expired-edge tests passed. PASS. | Loaded-view count has no denominator beyond the response. |
 | BUG-12 | Graph fan-out depended on query row order and included edges outside the displayed valid time. `graph.rs` bounds distinct visible candidates and `Graph.tsx` surfaces the cap. | Rust checks and 250-Alert corpus passed. PARTIAL. | Native fan-out, index and latency tests remain. |
@@ -85,7 +121,7 @@ Search works from both the overview and focused neighborhoods. It uses existing 
 | Gate | Actual result |
 | --- | --- |
 | Python compileall | Exit 0. Bytecode cache outside the repository. |
-| Python regressions | 225 tests passed, zero failures, exit 0. Two deployment config tests were explicitly excluded because they call Docker. |
+| Python regressions | 226 tests passed, zero failures, exit 0. Two deployment config tests were explicitly excluded because they call Docker. |
 | UserAccount | Targeted normalization-to-Statements and Python-to-Rust tests passed. |
 | Mock reliability | 21 passed, zero failures, exit 0. The Docker and HTTP calls under test use mocks. |
 | Rust formatting | `cargo fmt --all --check` exit 0. |
@@ -107,13 +143,13 @@ Ground truth binds entity type, value and scope to relation subject, predicate, 
 
 | Dataset | Records | Entities / relations correct | Exact provenance | Directional roles | Alert names | Replay matches | Normalized records/s |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| A | 20 | 50 / 40 | 40/40 | 40/40 | 20/20 | 20 | 2,184.9 |
-| B | 100 | 230 / 130 | 130/130 | 40/40 | 80/80 | 100 | 2,196.3 |
-| C | 250 | 500 / 250 | 250/250 | 250/250 | 250/250 | 250 | 3,188.0 |
-| D | 500 | 1,500 / 1,000 | 1,000/1,000 | 500/500 | 500/500 | 500 | 2,435.5 |
-| E | 5,000 | 11,500 / 6,500 | 6,500/6,500 | 2,000/2,000 | 4,000/4,000 | 5,000 | 2,364.5 |
+| A | 20 | 50 / 40 | 40/40 | 40/40 | 20/20 | 20 | 1,172.6 |
+| B | 100 | 230 / 130 | 130/130 | 40/40 | 80/80 | 100 | 1,294.3 |
+| C | 250 | 500 / 250 | 250/250 | 250/250 | 250/250 | 250 | 2,241.2 |
+| D | 500 | 1,500 / 1,000 | 1,000/1,000 | 500/500 | 500/500 | 500 | 2,304.8 |
+| E | 5,000 | 11,500 / 6,500 | 6,500/6,500 | 2,000/2,000 | 4,000/4,000 | 5,000 | 2,328.0 |
 
-Across the five datasets, there were zero normalization rejections, false merges, unexpected identity splits, unexpected duplicate entities or edges, and unsupported directional relations. Entity and relation precision and recall were 100% in each dataset. The 16 exact and 16 partial offline scope queries matched their ground truth. Dataset C linked one scoped IP to 250 distinct Alert identities. Dataset D exercised 12 tenant/source combinations and included ambiguous unscoped records. Dataset E's rates measure integrated normalization on synthetic inputs. The run's maximum RSS was 32,576 KiB. Cross-KB HTTP authorization, persisted graph consistency, and PostgreSQL performance were deferred. Reproduce the offline metrics with `python3 -m soorin.evaluation.graph_quality_datasets`.
+Across the five datasets, there were zero normalization rejections, false merges, unexpected identity splits, unexpected duplicate entities or edges, and unsupported directional relations. Entity and relation precision and recall were 100% in each dataset. The 16 exact and 16 partial offline scope queries matched their ground truth. Dataset C linked one scoped IP to 250 distinct Alert identities. Dataset D exercised 12 tenant/source combinations and included ambiguous unscoped records. Dataset E's rates measure integrated normalization on synthetic inputs. The run's maximum RSS was 283,576 KiB. Cross-KB HTTP authorization, persisted graph consistency, and PostgreSQL performance were deferred. Reproduce the offline metrics with `python3 -m soorin.evaluation.graph_quality_datasets`.
 
 ## API compatibility and producer follow-up
 

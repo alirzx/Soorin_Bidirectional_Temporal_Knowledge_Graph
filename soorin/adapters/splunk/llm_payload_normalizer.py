@@ -18,6 +18,7 @@ from soorin.contracts.storage_policy import bounded_source_name, minimize, safe_
 from soorin.extraction import extract_entities
 from soorin.extraction.soc_entities import DESTINATION_ENDPOINT_FIELDS, FIELD_TYPES, SOURCE_ENDPOINT_FIELDS, UNSTRUCTURED_FIELDS
 from soorin.identity import IdentityInput, resolve_identity
+from soorin.identity.normalization import normalize_text
 
 
 class NormalizationError(ValueError):
@@ -207,6 +208,10 @@ def _observation_layers(record: Mapping[str, Any], prefix: str = "raw_record"):
         if isinstance(nested, Mapping):
             yield from _observation_layers(nested, f"{prefix}.{key}")
 
+def _normalized_scope(value: str) -> str | None:
+    scope = bounded_source_name(value)
+    return normalize_text(scope).casefold() if scope else None
+
 
 def _structured_scope(raw: Mapping[str, Any], layer: Mapping[str, Any], field: str) -> str | None:
     leaf = field.rsplit(".", 1)[-1]
@@ -216,10 +221,10 @@ def _structured_scope(raw: Mapping[str, Any], layer: Mapping[str, Any], field: s
         if scope is not None:
             if not isinstance(scope, str):
                 raise NormalizationError("invalid_network_scope", "network scope must be a string")
-            return bounded_source_name(scope)
+            return _normalized_scope(scope)
         scope = _first(source, "network_scope", "network_id", "vpc_id", "subnet_id")
         if scope:
-            return bounded_source_name(scope)
+            return _normalized_scope(scope)
     return None
 
 
