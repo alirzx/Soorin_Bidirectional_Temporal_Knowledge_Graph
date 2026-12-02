@@ -1129,7 +1129,14 @@ async fn receipt_replay_materialization_binding_and_tenant_isolation() -> anyhow
     assert_eq!(status, 200);
     let normalized = preview["canonical_event"].clone();
     let mut previous = normalized.clone();
-    previous["entities"][0]["aliases"] = json!([]);
+    let alert = previous["entities"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|row| row["entity_type"] == "SecurityAlert")
+        .expect("curated preview contains a SecurityAlert");
+    assert_eq!(alert["aliases"], json!(["Synthetic replay"]));
+    alert["aliases"] = json!([]);
     previous["content_checksum"] = json!(soc_ingestion::source_checksum(&previous)?);
     assert_ne!(previous["content_checksum"], normalized["content_checksum"]);
     let native_path = format!("/api/v1/sources/{source}/knowledge-events");
@@ -1152,11 +1159,26 @@ async fn receipt_replay_materialization_binding_and_tenant_isolation() -> anyhow
             .fetch_one(&pool)
             .await?;
     assert_eq!(stored, previous);
+    // Two non-exact historical projections with the same original proof
+    // must stop admission until an exact canonical receipt exists.
+    let mut ambiguous = previous.clone();
+    ambiguous["attributes"]["synthetic_projection"] = json!("historical-alternate");
+    ambiguous["content_checksum"] = json!(soc_ingestion::source_checksum(&ambiguous)?);
+    let (status, alternative) = call(app.clone(), native_path.clone(), key, ambiguous).await?;
+    assert_eq!(status, 200);
+    assert_ne!(alternative["receipt_id"], original["receipt_id"]);
+    let (status, _) = call(app.clone(), curated_path.clone(), key, curated.clone()).await?;
+    assert_eq!(status, 409);
+
     // Exact canonical admission is independent of the curated source proof.
     let (status, native) = call(app.clone(), native_path, key, normalized).await?;
     assert_eq!(status, 200);
     assert_ne!(native["receipt_id"], original["receipt_id"]);
     assert_eq!(native["replayed"], false);
+    let (status, exact) = call(app.clone(), curated_path.clone(), key, curated.clone()).await?;
+    assert_eq!(status, 200);
+    assert_eq!(exact["receipt_id"], native["receipt_id"]);
+    assert_eq!(exact["replayed"], true);
 
     let mut changed = curated.clone();
     changed["record"]["src_ip"] = json!("192.0.2.9");

@@ -392,12 +392,17 @@ async fn admit(
         .bind(&key)
         .execute(&mut *tx)
         .await?;
-    if let Some(run_id) = run {
-        let occupied: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM soorin_ingestion_receipts WHERE source_id=$1 AND source_key=$2 AND acceptance_run IS DISTINCT FROM $3)")
-            .bind(source_id).bind(&key).bind(run_id).fetch_one(&mut *tx).await?;
-        if occupied {
-            return Err(AppError::Conflict("synthetic_record_range_occupied".into()).into());
-        }
+    let occupied: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM soorin_ingestion_receipts
+         WHERE source_id = $1 AND source_key = $2 AND acceptance_run IS DISTINCT FROM $3)",
+    )
+    .bind(source_id)
+    .bind(&key)
+    .bind(run)
+    .fetch_one(&mut *tx)
+    .await?;
+    if occupied {
+        return Err(AppError::Conflict("synthetic_record_range_occupied".into()).into());
     }
     let proposed = Uuid::now_v7();
     let checksum = field(&event, "content_checksum")?;
