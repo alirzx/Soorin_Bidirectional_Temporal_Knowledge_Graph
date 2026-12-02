@@ -1,5 +1,7 @@
 # SOC derived records
 
+The [graph construction guide](SOC_GRAPH_CONSTRUCTION_AND_RELATION_SEMANTICS.md#time-and-replay) explains how derived revisions participate in temporal graph reads.
+
 The curated preview and ingest endpoints accept the existing Splunk Alert profile and two additional profiles on authorized Splunk Statements sources. The source bearer and registered KB determine tenant and source scope. The envelope contains only `profile` and `record`. Native validation still enforces checksum v3, temporal bounds and the existing 17 entity and 15 relation types.
 
 | Profile | Source record identity | Graph identity |

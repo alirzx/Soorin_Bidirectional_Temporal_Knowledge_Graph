@@ -23,6 +23,8 @@ Security knowledge rarely lives in one place. SIEM events, notable alerts, inves
 
 Built on the [Utopia graph foundation](README.upstream.md), Soorin adds SOC-oriented data contracts, a reviewed security ontology, deterministic normalization, durable identity resolution, bitemporal knowledge, and agent-accessible retrieval.
 
+The [graph construction guide](docs/soorin/SOC_GRAPH_CONSTRUCTION_AND_RELATION_SEMANTICS.md) traces original source fields to persisted facts, temporal search, and the Graph Workspace.
+
 ## Core capabilities
 
 | Capability | What it enables |

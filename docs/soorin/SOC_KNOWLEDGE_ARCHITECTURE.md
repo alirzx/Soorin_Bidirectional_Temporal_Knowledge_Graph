@@ -1,5 +1,7 @@
 # Soorin SOC knowledge architecture
 
+See the [source-to-graph algorithm and persisted acceptance example](SOC_GRAPH_CONSTRUCTION_AND_RELATION_SEMANTICS.md).
+
 The current implementation is described in [Production architecture](PRODUCTION_ARCHITECTURE.md),
 [Security boundaries](SECURITY_BOUNDARIES.md), and [Acceptance evidence](FINAL_ACCEPTANCE_REPORT.md).
 Implementation does not imply deployed runtime acceptance.

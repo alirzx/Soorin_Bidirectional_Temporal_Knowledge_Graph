@@ -1,5 +1,7 @@
 # Testing and evaluation
 
+The [graph quality report](SOC_GRAPH_QUALITY_SEARCH_V1.md) links the PostgreSQL, browser, and preserved-data QA gates for this sprint.
+
 Use [Pre-build validation](PREBUILD_VALIDATION.md) for lightweight checks and
 [Build and test handoff](BUILD_AND_TEST_HANDOFF.md) for deferred runtime stages.
 [Acceptance report](FINAL_ACCEPTANCE_REPORT.md) distinguishes current evidence

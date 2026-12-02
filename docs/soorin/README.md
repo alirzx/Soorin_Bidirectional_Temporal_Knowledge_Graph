@@ -4,6 +4,8 @@
 
 [Product overview](../../README.md) · [Canonical deployment](SOURCE_DEPLOYMENT.md) · [Derived knowledge](SOC_DERIVED_RECORDS_V1.md)
 
+[Graph construction](SOC_GRAPH_CONSTRUCTION_AND_RELATION_SEMANTICS.md) · [Graph quality release runbook](SERVER55_GRAPH_QUALITY_RELEASE_RUNBOOK.md) · [SOC producer follow-up](AGENTIC_SOC_TKG_PRODUCER_FOLLOW_UP.md)
+
 ## Documentation map
 
 ```mermaid

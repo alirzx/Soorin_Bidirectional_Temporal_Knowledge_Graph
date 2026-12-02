@@ -1,5 +1,7 @@
 # Agentic_SOC integration v1
 
+See the [bounded Agentic SOC producer follow-up](AGENTIC_SOC_TKG_PRODUCER_FOLLOW_UP.md) for missing original observation roles.
+
 
 The [graph quality qualification report](SOC_GRAPH_QUALITY_SEARCH_V1.md) documents source roles, temporal name lookup, global graph search, and the offline audit.
 

@@ -1,5 +1,7 @@
 # Local and Server 55 source deployment
 
+Use the [graph quality release runbook](SERVER55_GRAPH_QUALITY_RELEASE_RUNBOOK.md) for the future preserve-mode rollout and rollback checklist.
+
 Run `scripts/source_deploy.py` from a clean, approved checkout. Use Python 3.11+,
 Docker with BuildKit and Compose v2.24.4+ (including the override/reset tags).
 Use one operator and one Docker context throughout the maintenance window.

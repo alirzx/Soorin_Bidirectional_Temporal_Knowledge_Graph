@@ -1,5 +1,7 @@
 # Production architecture
 
+The [graph quality release runbook](SERVER55_GRAPH_QUALITY_RELEASE_RUNBOOK.md) records the app, database, model and bridge boundaries for the future upgrade.
+
 Soorin is an independent Rust API, React UI, PostgreSQL/pgvector database and
 persistent file/index service. Agentic_SOC and optional model services are not
 startup dependencies. This is an engineering design; deployment acceptance is
