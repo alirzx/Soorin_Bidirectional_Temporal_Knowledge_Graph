@@ -1,5 +1,8 @@
 # Soorin TKG graph quality recovery
 
+The release closure reproduced the three historical graph citation and MCP label regressions on PostgreSQL at `1666e3b`. Correction `a4ac861` restores safe ordinary names for existing canonical-only entities at the requested knowledge time. Once name history exists, historical reads use the recorded facts and their merge ownership. An internal SOC key still needs a trusted label. The three original tests and all ten database naming tests passed locally after the correction. See [native setup](LOCAL_DEVELOPMENT.md) and [preserve-mode deployment](SERVER55_GRAPH_QUALITY_RELEASE_RUNBOOK.md). Earlier qualification dispositions below refer to their original checkpoints.
+
+
 ## Recovery and handoff
 
 The interrupted checkout at `/tmp/tkg-gq-work` and its toolchain and test logs were absent. The persistent TKG feature branch still pointed to `0886afdd1651ea5fb4eeaa25adc058edb6a93f3d`. No patch files or in-flight test processes were recoverable. The prior execution notes guided reconstruction of the Python extraction and normalization, Rust admission and retrieval, frontend, synthetic evaluation, and snapshot audit. The executable implementation and regressions now live in the persistent TKG checkout on `feat/soc-graph-quality-search-v1`.

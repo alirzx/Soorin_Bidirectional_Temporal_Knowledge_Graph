@@ -4,6 +4,41 @@
 
 For local and Server 55 source builds, use the [isolated source deployment procedure](SOURCE_DEPLOYMENT.md).
 
+## Native application and browser
+
+Use PostgreSQL 16 with the pgvector extension installed on that server, Rust stable with Cargo, Python 3.11+, Poppler tools (including `pdftotext`), Node 20+ and pnpm 10.2.1. A local PostgreSQL service makes this a fully native setup. PostgreSQL in a loopback-only container makes it a hybrid setup. The canonical Compose deployment exposes only the application on the host. A native app needs its own reachable database address.
+
+For a new local database, provision a migration owner, an empty database owned by that role, the `vector` extension, and a distinct login named `utopia_app` with CONNECT. Migration 0010 grants runtime privileges. Use a second, disposable database for automated tests. Keep passwords URL-encoded and provide the two PostgreSQL URLs through a private shell environment. Use the same database, data directory and signing/encryption keys for every preserve-mode restart.
+
+From the checkout, build both application components:
+
+```bash
+repo=$(pwd -P)
+(cd web && corepack pnpm install --frozen-lockfile && corepack pnpm build)
+cargo build --locked -p utopia-server
+python3 -m unittest discover -s soorin/tests -t .
+```
+
+Set `UTOPIA_DATABASE_URL` to the runtime login and `UTOPIA_MIGRATION_URL` to the owner login. Both URLs must identify the same dedicated database. Supply an absolute private directory in `TKG_LOCAL_STATE`. The app creates its key file on first start unless a persistent key is provided explicitly. The curated adapter starts `python3` from PATH and imports the checkout specified by `UTOPIA_SOC_PYTHON_ROOT`. Start from the isolated state directory so repository configuration does not select another service.
+
+```bash
+: "${TKG_LOCAL_STATE:?absolute directory for this local instance}"
+: "${UTOPIA_DATABASE_URL:?runtime database URL}"
+: "${UTOPIA_MIGRATION_URL:?migration database URL}"
+umask 077
+mkdir -p "$TKG_LOCAL_STATE/data"
+target=$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
+export UTOPIA_DATABASE_URL UTOPIA_MIGRATION_URL
+export UTOPIA_BIND_ADDR=127.0.0.1:35216 UTOPIA_COOKIE_SECURE=false
+export UTOPIA_WEB_DIST="$repo/web/dist" UTOPIA_DATA_DIR="$TKG_LOCAL_STATE/data"
+export UTOPIA_SOC_PYTHON_ROOT="$repo"
+(cd "$TKG_LOCAL_STATE" && exec "$target/debug/utopia-server")
+```
+
+Open `http://127.0.0.1:35216` and check `/api/v1/health`. Register the first local account, select its workspace, create restricted KBs and bind each Statements source independently. The server applies its embedded migration ledger on startup. Model workers are optional for curated ingestion, lexical search and graph reads. For model-backed retrieval, use the isolated workers and configure their endpoints and model IDs in workspace settings. Keep any host diagnostics on loopback. The first release rehearsal used host-native Rust, Python and browser assets with PostgreSQL 16 in Docker. Its native app port was 35216 and its disposable database port was 35432.
+
+## Historical container labs
+
 Repository: `/mnt/X/Soorin/soorin_bi_TKG/utopia`; active branch: `main`. Preserve existing services and volumes.
 Both the historical 1516/1517 lab and the 2516/2517 source-build project may already
 exist; inventory ports, container/project names and mounted volumes before startup.
