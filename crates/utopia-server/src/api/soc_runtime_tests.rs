@@ -1113,6 +1113,63 @@ async fn receipt_replay_materialization_binding_and_tenant_isolation() -> anyhow
             "materialization_ms":latency(&mut materialization_ms),"context_ms":latency(&mut context_ms)})
         );
     }
+    // Simulate an older canonical projection of the same original source
+    // record, admitted before the receiver knew about the new display alias.
+    let curated = json!({"profile":"agentic-soc.splunk-curated.v1", "record":{
+        "alert_row_id":"synthetic-curated-upgrade", "event_time":"2026-11-01T10:00:00Z",
+        "source_revision_id":"rev-a", "title":"Synthetic replay", "src_ip":"192.0.2.8"}});
+    let key = "synthetic-only-token";
+    let (status, preview) = call(
+        app.clone(),
+        format!("/api/v1/sources/{source}/soc/preview"),
+        key,
+        curated.clone(),
+    )
+    .await?;
+    assert_eq!(status, 200);
+    let normalized = preview["canonical_event"].clone();
+    let mut previous = normalized.clone();
+    previous["entities"][0]["aliases"] = json!([]);
+    previous["content_checksum"] = json!(soc_ingestion::source_checksum(&previous)?);
+    assert_ne!(previous["content_checksum"], normalized["content_checksum"]);
+    let native_path = format!("/api/v1/sources/{source}/knowledge-events");
+    let (status, original) = call(app.clone(), native_path.clone(), key, previous.clone()).await?;
+    assert_eq!(status, 200);
+    let curated_path = format!("/api/v1/sources/{source}/soc/ingest");
+    let (left, right) = tokio::join!(
+        call(app.clone(), curated_path.clone(), key, curated.clone()),
+        call(app.clone(), curated_path.clone(), key, curated.clone())
+    );
+    for (status, replay) in [left?, right?] {
+        assert_eq!(status, 200);
+        assert_eq!(replay["receipt_id"], original["receipt_id"]);
+        assert_eq!(replay["job_id"], original["job_id"]);
+        assert_eq!(replay["replayed"], true);
+    }
+    let stored: Value =
+        sqlx::query_scalar("SELECT payload FROM soorin_ingestion_receipts WHERE id = $1")
+            .bind(original["receipt_id"].as_str().unwrap().parse::<Uuid>()?)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(stored, previous);
+    // Exact canonical admission is independent of the curated source proof.
+    let (status, native) = call(app.clone(), native_path, key, normalized).await?;
+    assert_eq!(status, 200);
+    assert_ne!(native["receipt_id"], original["receipt_id"]);
+    assert_eq!(native["replayed"], false);
+
+    let mut changed = curated.clone();
+    changed["record"]["src_ip"] = json!("192.0.2.9");
+    let (status, changed_source) = call(app.clone(), curated_path.clone(), key, changed).await?;
+    assert_eq!(status, 200);
+    assert_ne!(changed_source["receipt_id"], original["receipt_id"]);
+    let mut revised = curated;
+    revised["record"]["source_revision_id"] = json!("rev-b");
+    let (status, changed_revision) = call(app.clone(), curated_path, key, revised).await?;
+    assert_eq!(status, 200);
+    assert_ne!(changed_revision["receipt_id"], original["receipt_id"]);
+    assert_ne!(changed_revision["receipt_id"], changed_source["receipt_id"]);
+
     sqlx::query("DELETE FROM jobs WHERE payload->>'kb_id'=$1 OR payload->>'document_id' IN (SELECT id::text FROM documents WHERE kb_id=$2)")
         .bind(kb.to_string()).bind(kb).execute(&pool).await?;
     sqlx::query("DELETE FROM organizations WHERE id=$1")

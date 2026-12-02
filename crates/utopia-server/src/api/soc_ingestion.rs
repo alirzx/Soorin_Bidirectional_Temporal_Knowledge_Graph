@@ -104,6 +104,14 @@ pub fn validate(event: &Value) -> anyhow::Result<()> {
             "dangling_relation"
         );
     }
+    anyhow::ensure!(
+        event["content_checksum"].as_str() == Some(source_checksum(event)?.as_str()),
+        "source_checksum_mismatch"
+    );
+    Ok(())
+}
+
+pub(super) fn source_checksum(event: &Value) -> anyhow::Result<String> {
     let mut source = event.clone();
     let source = source
         .as_object_mut()
@@ -129,11 +137,7 @@ pub fn validate(event: &Value) -> anyhow::Result<()> {
         "soorin.source-content.sha256.v3\0{}",
         python_json(&Value::Object(source.clone()))?
     );
-    anyhow::ensure!(
-        event["content_checksum"].as_str() == Some(hex_digest(bytes.as_bytes()).as_str()),
-        "source_checksum_mismatch"
-    );
-    Ok(())
+    Ok(hex_digest(bytes.as_bytes()))
 }
 
 fn canonicalize_source(source: &mut serde_json::Map<String, Value>) -> anyhow::Result<()> {
@@ -306,13 +310,18 @@ fn curated_source_proof(event: &Value) -> Option<Value> {
     {
         return None;
     }
-    Some(json!([{
+    let mut proof = json!({
         "evidence_id": evidence_id,
         "source_record_id": record,
         "source_system": event["source_system"],
         "source_instance": event["source_instance"],
+        "field_path": candidate["field_path"],
         "checksum": checksum
-    }]))
+    });
+    if let Some(revision) = event["source_revision_id"].as_str() {
+        proof["source_revision_id"] = json!(revision);
+    }
+    Some(json!([proof]))
 }
 
 async fn admit(
@@ -402,6 +411,8 @@ async fn admit(
              WHERE source_id = $1 AND source_key = $2 AND acceptance_run IS NOT DISTINCT FROM $3
                AND (payload->'evidence') @> $4::jsonb
                AND (payload->>'source_revision_id') IS NOT DISTINCT FROM $6
+               AND (payload->>'curated_payload_version') IS NOT DISTINCT FROM $7
+               AND kb_id = $8
              ORDER BY exact DESC, id LIMIT 2",
         )
         .bind(source_id)
@@ -410,6 +421,8 @@ async fn admit(
         .bind(proof)
         .bind(checksum)
         .bind(event["source_revision_id"].as_str())
+        .bind(event["curated_payload_version"].as_str())
+        .bind(source.kb_id)
         .fetch_all(&mut *tx)
         .await?;
         match matches.as_slice() {
@@ -1419,6 +1432,69 @@ mod rendering_tests {
 #[cfg(test)]
 mod curated_source_proof_tests {
     use super::{curated_source_proof, json};
+
+    #[test]
+    fn curated_python_candidate_passes_native_validation_and_rendering() -> anyhow::Result<()> {
+        use std::{
+            io::Write,
+            process::{Command, Stdio},
+        };
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../soorin/tests/fixtures/soc_e2e_scenarios_v1.json"
+        ))?;
+        let row = &fixture["records"][0];
+        let mut record = row["raw_record"].clone();
+        record["llm_payload"] = row["llm_payload"].clone();
+        record["src_ip"] = json!("192.0.2.10");
+        record["dst_ip"] = json!("192.0.2.20");
+        let body = json!({"profile":"agentic-soc.splunk-curated.v1", "record":record});
+        let transport = json!({
+            "http_body":body.to_string(),
+            "scope":{"tenant_id":row["tenant_id"],"source_system":"splunk","source_instance":row["source_instance"]}
+        });
+        let mut child = Command::new("python3")
+            .args(["-S", "-m", "soorin.ops.http_adapter"])
+            .env(
+                "PYTHONPATH",
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
+            )
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&serde_json::to_vec(&transport)?)?;
+        let result = child.wait_with_output()?;
+        assert!(result.status.success());
+        let response: serde_json::Value = serde_json::from_slice(&result.stdout)?;
+        let event = &response["canonical_event"];
+        super::validate(event)?;
+        assert!(curated_source_proof(event).is_some());
+        let native = super::render(event)?;
+        let relations = native["s"].as_array().unwrap();
+        for (predicate, field) in [
+            ("originated from", "raw_record.src_ip"),
+            ("destination address", "raw_record.dst_ip"),
+            ("involves user", "llm_payload.alert_fields.user"),
+        ] {
+            let row = relations
+                .iter()
+                .find(|row| row[2] == predicate)
+                .expect(predicate);
+            let cites: Vec<String> =
+                serde_json::from_str(row[5]["evidence_ids"].as_str().unwrap())?;
+            assert!(event["evidence"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|evidence| evidence["field_path"] == field
+                    && cites.iter().any(|id| evidence["evidence_id"] == *id)));
+        }
+        Ok(())
+    }
 
     #[test]
     fn only_a_matching_record_digest_can_be_used_as_replay_proof() {
