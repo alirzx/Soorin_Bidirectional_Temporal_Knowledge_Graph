@@ -2,7 +2,7 @@
 from __future__ import annotations
 from collections.abc import Mapping
 import re
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 SENSITIVE_KEYS = frozenset({'_raw', 'raw', 'raw_record', 'raw_payload', 'message', 'log', 'logs',
                            'password', 'passwd', 'secret', 'token', 'access_token', 'api_key',
@@ -41,7 +41,7 @@ def safe_uri(value: str | None, *, schemes: tuple[str, ...]) -> str | None:
         parts = urlsplit(value)
         if parts.scheme not in schemes or not parts.hostname or parts.username is not None:
             return None
-        if _CREDENTIAL.search(parts.path):
+        if _CREDENTIAL.search(unquote(parts.path)) or _CREDENTIAL.search(unquote(parts.netloc)):
             return None
         return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
     except ValueError:

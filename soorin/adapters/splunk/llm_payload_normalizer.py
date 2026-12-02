@@ -444,7 +444,7 @@ def normalize_llm_payload(
             entity_by_pair[pair] = entity
         field_id = remember_field(path)
         semantic_observations += 1
-        supported_anchor = evidence_anchor.entity_type in {"SecurityAlert", "SplunkNotable"}
+        supported_anchor = evidence_anchor.entity_type in {"SecurityAlert", "SplunkNotable", "SecurityEvent"}
         if entity.entity_type == "Ticket":
             ticket_subject = case or explicit.get("SecurityAlert")
             if ticket_subject:
