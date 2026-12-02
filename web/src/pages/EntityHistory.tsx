@@ -10,6 +10,7 @@ import { api, type EntityHistoryEvent } from "../api";
 import { S } from "../i18n";
 import { predicateSentence } from "../predicateText";
 import { useKbId } from "../kb";
+import { graphEntityLabel } from "./graphEntitySearch";
 import { Pager } from "../ui";
 
 const PER = 20;
@@ -67,7 +68,7 @@ const ym = (iso: string | null) => (iso ? iso.slice(0, 7) : null);
 
 /** 宾语：实体名优先，其次字面值（属性事实）的摘要/值 */
 function objectText(e: EntityHistoryEvent): string {
-  if (e.other_name) return e.other_name;
+  if (e.other_name) return graphEntityLabel(e.other_name, S.graph.unnamedEntity);
   const v = e.object_value as { summary?: unknown; value?: unknown } | null;
   const raw = v?.summary ?? v?.value;
   return raw === undefined || raw === null ? "—" : String(raw);
@@ -123,7 +124,7 @@ function EventRow({ e }: { e: EntityHistoryEvent }) {
             <span className="text-small text-ink-2">
               {e.kind === "merged_away" ? "→ " : "← "}
             </span>
-            <span className="text-ink">{e.other_name ?? S.graph.historyGoneEntity}</span>
+            <span className="text-ink">{e.other_name ? graphEntityLabel(e.other_name, S.graph.unnamedEntity) : S.graph.historyGoneEntity}</span>
           </div>
         ) : (
           <div className="mt-1 text-body text-ink-2 truncate">

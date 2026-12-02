@@ -24,7 +24,8 @@ import {
   PROOF_INDENT_CAP,
   walkProofSteps,
 } from "./Graph";
-import type { EntityFact, ProofStep } from "../api";
+import { api, type EntityFact, type GraphEdge, type GraphNode, type ProofStep } from "../api";
+import { graphEntityLabel, loadedConnectedAlerts, nextEntityOffset, orderedUniqueEntities } from "./graphEntitySearch";
 
 const base: EntityFact = {
   id: "f",
@@ -285,5 +286,64 @@ describe("proofIndentClass", () => {
     for (let depth = 0; depth <= 12; depth++) {
       expect(proofIndentClass(depth)).toContain("mt-1");
     }
+  });
+});
+function node(id: string, type_key = "security_alert"): GraphNode {
+  return { id, name: "Synthetic alert", type_key, type_label: "Alert", color: "#94a3b8",
+    shape: "circle", degree: 50, disambiguator: null };
+}
+
+describe("graph entity search", () => {
+  it("uses explicit server offsets after the first page and retains same-title identities", async () => {
+    const all = Array.from({ length: 125 }, (_, i) => node(String(i)));
+    const mock = vi.fn(async (path: string) => {
+      const url = new URL(path, "https://example.test");
+      expect(url.pathname).toBe("/api/v1/kbs/synthetic/entities");
+      expect(url.searchParams.get("q")).toBe("Synthetic alert %");
+      const offset = Number(url.searchParams.get("offset"));
+      const limit = Number(url.searchParams.get("limit"));
+      return { ok: true, json: async () => ({ entities: all.slice(offset, offset + limit), total: all.length }) };
+    });
+    vi.stubGlobal("fetch", mock);
+    try {
+      const pages = [];
+      let offset: number | undefined = 0;
+      while (offset !== undefined) {
+        const page = await api.searchEntities("synthetic", "Synthetic alert %", 20, offset);
+        pages.push(page);
+        offset = nextEntityOffset(page, offset);
+      }
+      expect(mock).toHaveBeenCalledTimes(7);
+      expect(orderedUniqueEntities([...pages, pages[0]]).map((hit) => hit.id)).toEqual(all.map((hit) => hit.id));
+      expect(nextEntityOffset({ entities: [], total: 130 }, 120)).toBeUndefined();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("hides durable identity keys while preserving a real hash indicator", () => {
+    const hash = "a".repeat(64);
+    expect(graphEntityLabel("soorin:indicator:" + hash, "Unnamed")).toBe("Unnamed");
+    expect(graphEntityLabel(hash, "Unnamed")).toBe(hash);
+    expect(graphEntityLabel("Alert with a display name", "Unnamed")).toBe("Alert with a display name");
+  });
+
+  it("counts unique loaded alerts independently of reverse, expired and blocked edges", () => {
+    const edge = (source: string, target: string, overrides: Partial<GraphEdge> = {}): GraphEdge => ({
+      id: source + target, source, target, predicate: "originated_from", label: "originated from",
+      said_as: null, inferred: false, derived: false, rule: null, premises: [],
+      valid_from: null, valid_to: null, holds_from: null, holds_to: null,
+      confidence: 1, contested: false, blocked: false, qualifiers: [], ...overrides,
+    });
+    const nodes = [node("ip", "ip_address"), node("a"), node("b"), node("c"), node("d")];
+    const edges = [
+      edge("a", "ip"), edge("ip", "a", { derived: true }),
+      edge("a", "ip", { predicate: "destination address" }),
+      edge("b", "ip", { holds_to: "2026-01-02T00:00:00Z" }),
+      edge("ip", "c", { blocked: true }), edge("ip", "d", { derived: true }),
+      edge("unloaded", "ip"), edge("b", "c"),
+    ];
+    expect(loadedConnectedAlerts("ip", nodes, edges, Date.parse("2026-01-02T00:00:00Z"), true)).toBe(1);
+    expect(loadedConnectedAlerts("ip", nodes, edges, null, false)).toBe(3);
   });
 });

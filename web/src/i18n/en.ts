@@ -931,8 +931,12 @@ export const en = {
     layoutForce: "Force layout",
     layoutCircular: "Circular layout",
     layoutPack: "Cluster by type",
-    searchEntity: "Search entities…",
-    searchInSubgraph: "Search in subgraph…",
+    searchEntity: "Search the knowledge base…",
+    searchEmpty: "No matching entities",
+    searchRetry: "Search failed. Retry",
+    unnamedEntity: "Unnamed entity",
+    loadedConnectedAlerts: (n: number) => `${n} connected alerts loaded`,
+    neighborhoodCapped: (n: number) => `Neighborhood limit reached (${n} entities). Search to open another entity.`,
     backToOverview: "← Full graph",
     // 顺序不是随便排的：模型没配好之前，上传的文档只会排队等着，
     // 一个实体也抽不出来。先配模型，再传文档

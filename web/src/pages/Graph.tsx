@@ -8,7 +8,8 @@ import {
   useState,
   type MutableRefObject,
 } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { graphEntityLabel, loadedConnectedAlerts, nextEntityOffset, orderedUniqueEntities } from "./graphEntitySearch";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import Graphology from "graphology";
 import { circular, circlepack } from "graphology-layout";
@@ -266,6 +267,10 @@ const FADE_MS = 320;
 
 export function Graph() {
   const kbId = useKbId();
+  return <GraphView key={kbId} kbId={kbId} />;
+}
+
+function GraphView({ kbId }: { kbId: string }) {
   const { kb } = useKb();
   /* 地址栏与画面**双向**同步。
      从前只有"进"这一半：`?entity=` 在挂载时读一次就再不管了——
@@ -282,6 +287,11 @@ export function Graph() {
   const [selected, setSelected] = useState<string | null>(entityParam ?? null);
   const [searchInput, setSearchInput] = useState("");
   const [searchQ, setSearchQ] = useState("");
+  const searchResultsRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const timer = window.setTimeout(() => setSearchQ(searchInput.trim()), 180);
+    return () => window.clearTimeout(timer);
+  }, [searchInput]);
   const [hiddenTypes, setHiddenTypes] = useState<Set<string>>(new Set());
   // 推出来的边显不显示。默认显示——推理默认关着，有派生就意味着用户开过开关
   const [showDerived, setShowDerived] = useState(true);
@@ -338,11 +348,7 @@ export function Graph() {
           : new Date(timeT).toISOString().slice(0, 10);
     const next = {
       entity: selected ?? undefined,
-      // **与 entity 相同就不写**：点搜索结果会同时设这两个，
-      // 照直写出来地址栏里就是同一串 UUID 出现两遍。
-      // 只有"聚焦在 A 的邻域、却选中了 B"时它才带信息
-      focus:
-        focusEntity && focusEntity !== selected ? focusEntity : undefined,
+      focus: focusEntity ?? undefined,
       at,
     };
     if (
@@ -376,6 +382,17 @@ export function Graph() {
     setSelected((cur) => (cur === e ? cur : e));
     setFocusEntity((cur) => (cur === f ? cur : f));
   }, [search.entity, search.focus]);
+  useEffect(() => {
+    if (!search.at) return;
+    if (search.at === "all") setTimeT(null);
+    else {
+      const moment = Date.parse(search.at);
+      if (Number.isFinite(moment)) {
+        setTimeT((previous) => previous !== null &&
+          new Date(previous).toISOString().slice(0, 10) === search.at ? previous : moment);
+      }
+    }
+  }, [search.at]);
   /* 布局模式：force = FA2 斥力；circular = 圆环；pack = 按类型圆填充聚簇 */
   type LayoutMode = "force" | "circular" | "pack";
   const [layoutMode, setLayoutMode] = useState<LayoutMode>("force");
@@ -395,41 +412,44 @@ export function Graph() {
     isAdmin: !!me.data?.is_admin,
     canUpload: kb?.my_role !== "viewer",
   });
-  const data = useQuery({
+  const allTime = useQuery({
     queryKey: ["graph", kb?.id, focusEntity, nodeBudget],
-    queryFn: () =>
+    queryFn: ({ signal }) =>
       focusEntity
-        ? api.graphNeighborhood(kb!.id, focusEntity)
-        : api.graphOverview(kb!.id, nodeBudget),
+        ? api.graphNeighborhood(kb!.id, focusEntity, undefined, signal)
+        : api.graphOverview(kb!.id, nodeBudget, undefined, signal),
     enabled: !!kb,
   });
-
-  // 全图模式走全库实体搜索；子图模式只在已加载的子图内客户端过滤
-  const inSubgraph = !!focusEntity;
-  // 搜到的条数上限。**「加载更多」而不是翻页**：这是个下拉建议框，
-  // 用户在找一个具体的实体，翻页会让他丢掉刚才扫过的那几条
-  const [searchLimit, setSearchLimit] = useState(10);
-  useEffect(() => setSearchLimit(10), [searchQ]);
-  const candidates = useQuery({
-    queryKey: ["entitySearch", kb?.id, searchQ, searchLimit],
-    queryFn: () => api.searchEntities(kb!.id, searchQ, searchLimit),
-    enabled: !!kb && searchQ.length > 0 && !inSubgraph,
-    placeholderData: (prev) => prev,
+  const [snapshotAt, setSnapshotAt] = useState<string>();
+  useEffect(() => {
+    if (playing) return;
+    const timer = window.setTimeout(() => {
+      setSnapshotAt(timeT === null ? undefined : new Date(timeT).toISOString());
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [timeT, playing]);
+  // The unfiltered response keeps the scrubber range stable while the server
+  // finds neighbors at the selected valid time.
+  const snapshot = useQuery({
+    queryKey: ["graph", kb?.id, focusEntity, nodeBudget, "snapshot", snapshotAt],
+    queryFn: ({ signal }) => focusEntity
+      ? api.graphNeighborhood(kb!.id, focusEntity, snapshotAt, signal)
+      : api.graphOverview(kb!.id, nodeBudget, snapshotAt, signal),
+    enabled: !!kb && !!snapshotAt && timeT !== null && !playing,
   });
-  const subgraphHits = useMemo(() => {
-    if (!inSubgraph || !searchQ || !data.data) return [];
-    const q = searchQ.toLowerCase();
-    return data.data.nodes
-      .filter(
-        (n) =>
-          n.name.toLowerCase().includes(q) ||
-          n.disambiguator?.toLowerCase().includes(q),
-      )
-      .slice(0, 10);
-  }, [inSubgraph, searchQ, data.data]);
-  const searchHits = inSubgraph
-    ? subgraphHits
-    : (candidates.data?.entities ?? []);
+  const atSnapshot = timeT !== null && snapshotAt === new Date(timeT).toISOString();
+  const data = !playing && atSnapshot && snapshot.isSuccess ? snapshot : allTime;
+
+  const candidates = useInfiniteQuery({
+    queryKey: ["entitySearch", kb?.id, searchQ],
+    queryFn: ({ signal, pageParam }) => api.searchEntities(kb!.id, searchQ, 20, pageParam, signal),
+    initialPageParam: 0,
+    getNextPageParam: (last, _pages, offset) => nextEntityOffset(last, offset),
+    enabled: !!kb && searchQ.length > 0 && searchInput.trim() === searchQ,
+  });
+  const searchHits = useMemo(() => orderedUniqueEntities(candidates.data?.pages ?? []), [candidates.data]);
+  const searchTotal = candidates.data?.pages.at(-1)?.total ?? 0;
+  const searchReady = searchInput.trim() === searchQ;
 
   const containerRef = useRef<HTMLDivElement>(null);
   const gridRef = useRef<HTMLCanvasElement>(null);
@@ -770,7 +790,7 @@ export function Graph() {
     for (const n of data.data.nodes) {
       if (!g.hasNode(n.id)) {
         g.addNode(n.id, {
-          label: n.name,
+          label: graphEntityLabel(n.name, S.graph.unnamedEntity),
           // Semantica 配方：深壳 + 14% 类型 tint，核心 50% tint，钢灰描边微 tint
           color: mix(NODE_CORE_BASE, n.color, NODE_CORE_MIX),
           shellColor: mix(NODE_SHELL_BASE, n.color, NODE_TINT_MIX),
@@ -1367,6 +1387,11 @@ export function Graph() {
   const totalNodes = data.data?.total_nodes ?? nodeCount;
   const totalEdges = data.data?.total_edges ?? edgeCount;
   const capped = totalNodes > nodeCount;
+  const neighborhoodCapped = !!focusEntity && nodeCount >= 300;
+  const connectedAlerts = focusEntity && data.data
+    ? loadedConnectedAlerts(focusEntity, data.data.nodes, data.data.edges, timeT, !showDerived)
+    : 0;
+  const timelineEdges = allTime.data?.edges ?? data.data?.edges ?? [];
 
   return (
     <div className="h-full relative">
@@ -1377,63 +1402,78 @@ export function Graph() {
           <Input
             icon={<Search size={12} />}
             className="w-58 u-lift"
-            placeholder={
-              inSubgraph ? S.graph.searchInSubgraph : S.graph.searchEntity
-            }
+            aria-label={S.graph.searchEntity}
+            placeholder={S.graph.searchEntity}
             value={searchInput}
-            onChange={(e) => {
-              setSearchInput(e.target.value);
-              setSearchQ(e.target.value.trim());
+            onChange={(e) => setSearchInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") setSearchInput("");
+              if (e.key === "ArrowDown" && searchReady && searchHits.length > 0) {
+                e.preventDefault();
+                searchResultsRef.current?.querySelector("button")?.focus();
+              }
             }}
           />
-          {searchQ && searchHits.length > 0 && (
-            <div className="glass-strong absolute mt-1 w-full rounded-overlay u-lift-strong overflow-hidden">
-              {searchHits.map((c) => (
-                <Row
-                  key={c.id}
-                  trailing={c.type_label}
-                  onClick={() => {
-                    // 子图内命中：只选中（已在视野里）；全图搜索：跳到该实体邻域
-                    if (!inSubgraph) setFocusEntity(c.id);
-                    setSelected(c.id);
-                    setSearchInput("");
-                    setSearchQ("");
-                  }}
-                >
-                  <span className="flex min-w-0 items-center gap-2">
-                    <span
-                      className="h-2.5 w-2.5 shrink-0 rounded-full"
-                      style={{ background: c.color }}
-                    />
-                    {/* **名字最后才让**：两段都是 truncate 的话，flex 按各自
-                        的宽度一起收，一个长一点的消歧词能把名字挤成「Ac…」。
-                        消歧词收得快四倍、且最多占四成——它是补充，名字才是
-                        这一行要读的东西 */}
-                    <span className="truncate">{c.name}</span>
-                    {c.disambiguator && c.disambiguator !== c.type_label && (
-                      <span className="min-w-0 max-w-[40%] shrink-[4] truncate text-small text-ink-2">
-                        · {c.disambiguator}
+          {searchInput.trim() && (
+            <div
+              ref={searchResultsRef}
+              className="glass-strong absolute mt-1 max-h-72 w-full overflow-auto rounded-overlay u-lift-strong"
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  setSearchInput("");
+                  searchResultsRef.current?.parentElement?.querySelector("input")?.focus();
+                }
+              }}
+            >
+              {!searchReady || candidates.isPending ? (
+                <div role="status" className="px-3 py-2 text-small text-ink-2">{S.nav.loading}</div>
+              ) : (
+                <>
+                  {searchHits.map((c) => (
+                    <Row
+                      key={c.id}
+                      trailing={c.type_label}
+                      onClick={() => {
+                        setFocusEntity(c.id);
+                        setSelected(c.id);
+                        setSearchInput("");
+                      }}
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <span className="h-2.5 w-2.5 shrink-0 rounded-full" style={{ background: c.color }} />
+                        <span className="truncate">{graphEntityLabel(c.name, S.graph.unnamedEntity)}</span>
+                        {c.disambiguator && c.disambiguator !== c.type_label && (
+                          <span className="min-w-0 max-w-[40%] shrink-[4] truncate text-small text-ink-2">
+                            · {c.disambiguator}
+                          </span>
+                        )}
                       </span>
-                    )}
-                  </span>
-                </Row>
-              ))}
-              {/* 还有更多没显示。**说清剩多少**——从前固定十条，想找的那个
-                  不在这十条里的时候，界面上一点线索都没有。子图内搜索是客户端
-                  过滤，没有「更多」这回事 */}
-              {!inSubgraph &&
-                (candidates.data?.total ?? 0) > searchHits.length && (
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    className="w-full justify-start rounded-none border-t border-line"
-                    onClick={() => setSearchLimit((n) => n + 20)}
-                  >
-                    {S.graph.searchMore(
-                      candidates.data!.total - searchHits.length,
-                    )}
-                  </Button>
-                )}
+                    </Row>
+                  ))}
+                  {candidates.isError ? (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="w-full justify-start rounded-none border-t border-line"
+                      onClick={() => candidates.isFetchNextPageError ? candidates.fetchNextPage() : candidates.refetch()}
+                    >
+                      {S.graph.searchRetry}
+                    </Button>
+                  ) : candidates.hasNextPage ? (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="w-full justify-start rounded-none border-t border-line"
+                      disabled={candidates.isFetchingNextPage}
+                      onClick={() => candidates.fetchNextPage()}
+                    >
+                      {candidates.isFetchingNextPage ? S.nav.loading : S.graph.searchMore(searchTotal - searchHits.length)}
+                    </Button>
+                  ) : searchHits.length === 0 ? (
+                    <div role="status" className="px-3 py-2 text-small text-ink-2">{S.graph.searchEmpty}</div>
+                  ) : null}
+                </>
+              )}
             </div>
           )}
         </div>
@@ -1680,6 +1720,13 @@ export function Graph() {
               当前缀时它一出现就把整块撑宽，而这一块是靠右的——
               于是每次重新布局，左边的档位按钮都会被挤着跳一下。
               自己占一行，第一行的宽度就不再随它变 */}
+          {focusEntity && data.isSuccess && (connectedAlerts > 0 || neighborhoodCapped) && (
+            <div className="text-fine text-ink-2">
+              {connectedAlerts > 0 && S.graph.loadedConnectedAlerts(connectedAlerts)}
+              {connectedAlerts > 0 && neighborhoodCapped ? " · " : ""}
+              {neighborhoodCapped && S.graph.neighborhoodCapped(nodeCount)}
+            </div>
+          )}
           {stabilizing && (
             <div className="flex items-center gap-2 text-fine text-ink-2">
               <Loader2 size={11} className="animate-spin" />
@@ -1836,9 +1883,9 @@ export function Graph() {
       )}
 
       {/* 底部居中悬浮时间岛 */}
-      {edgeCount > 0 && (
+      {timelineEdges.length > 0 && (
         <TimeScrubber
-          edges={data.data!.edges}
+          edges={timelineEdges}
           value={timeT}
           onChange={setTimeT}
           playing={playing}
@@ -2965,7 +3012,7 @@ function EntityPanel({
                   className="text-title font-semibold tracking-tight text-ink"
                   style={{ fontFamily: "var(--font-display)" }}
                 >
-                  {e.name}
+                  {graphEntityLabel(e.name, S.graph.unnamedEntity)}
                 </span>
               </div>
               {/* 消歧后缀找不到关联事实时兜底成类型标签，那就与后面的类型重复了 */}
@@ -3273,8 +3320,8 @@ function NameSection({
                   <Tag size={12} />
                 </span>
                 <span className="min-w-0 flex-1">
-                  <span className="block truncate text-body text-ink" title={n.name}>
-                    {n.name}
+                  <span className="block truncate text-body text-ink" title={graphEntityLabel(n.name, S.graph.unnamedEntity)}>
+                    {graphEntityLabel(n.name, S.graph.unnamedEntity)}
                   </span>
                   <span className="flex items-center gap-2 text-fine text-ink-2">
                     {n.canonical && <span>{S.graph.shownName}</span>}
@@ -3461,7 +3508,7 @@ function FactRow({
                   role="link"
                   tabIndex={0}
                   className={POINT_WORD}
-                  title={S.graph.openEntity(fact.other_name ?? "")}
+                  title={S.graph.openEntity(graphEntityLabel(fact.other_name, S.graph.unnamedEntity))}
                   onClick={goOther}
                   onMouseEnter={() => {
                     // 指着宾语说的是那个实体，不是这条边：边先放下，出了这个词再拿起来
@@ -3476,7 +3523,7 @@ function FactRow({
                     if (ev.key === "Enter") goOther(ev);
                   }}
                 >
-                  {fact.other_name ?? "?"}
+                  {graphEntityLabel(fact.other_name, S.graph.unnamedEntity)}
                 </span>
               </span>
             ) : (

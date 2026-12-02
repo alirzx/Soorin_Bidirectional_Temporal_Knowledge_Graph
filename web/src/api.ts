@@ -2057,29 +2057,30 @@ export const api = {
       method: "PUT",
       body: JSON.stringify(body),
     }),
-  graphOverview: (kbId: string, limit?: number) =>
-    request<{
-      nodes: GraphNode[];
-      edges: GraphEdge[];
-      /** 库里一共有多少。**与 nodes.length 不是一回事**——画布只画度数最高的
-       *  那一批，把上限当成规模显示是这个接口从前最误导人的地方 */
-      total_nodes?: number;
-      total_edges?: number;
-    }>(`/api/v1/kbs/${kbId}/graph/overview${limit ? `?limit=${limit}` : ""}`),
-  /** 邻域视图**没有总数**：它本来就只是一小片，说「共 325 个」没有意义。
-   *  两个字段声明成可选，好让调用方与总览共用一个类型 */
-  graphNeighborhood: (kbId: string, entityId: string) =>
+  graphOverview: (kbId: string, limit: number, at?: string, signal?: AbortSignal) =>
     request<{
       nodes: GraphNode[];
       edges: GraphEdge[];
       total_nodes?: number;
       total_edges?: number;
-    }>(`/api/v1/kbs/${kbId}/graph/neighborhood?entity=${entityId}&hops=2`),
-  /** 按名字找实体。**一并回总数**——「宁分勿合」会造出一堆同名，
-   *  固定十条时想找的那个可能根本不在这十条里 */
-  searchEntities: (kbId: string, q: string, limit = 10) =>
+    }>(
+      `/api/v1/kbs/${kbId}/graph/overview?limit=${limit}${at ? `&at=${encodeURIComponent(at)}` : ""}`,
+      { signal },
+    ),
+  graphNeighborhood: (kbId: string, entityId: string, at?: string, signal?: AbortSignal) =>
+    request<{
+      nodes: GraphNode[];
+      edges: GraphEdge[];
+      total_nodes?: number;
+      total_edges?: number;
+    }>(
+      `/api/v1/kbs/${kbId}/graph/neighborhood?entity=${entityId}&hops=2${at ? `&at=${encodeURIComponent(at)}` : ""}`,
+      { signal },
+    ),
+  searchEntities: (kbId: string, q: string, limit = 10, offset = 0, signal?: AbortSignal) =>
     request<{ entities: GraphNode[]; total: number }>(
-      `/api/v1/kbs/${kbId}/entities?q=${encodeURIComponent(q)}&limit=${limit}`,
+      `/api/v1/kbs/${kbId}/entities?q=${encodeURIComponent(q)}&limit=${limit}&offset=${offset}`,
+      { signal },
     ),
   entityDetail: (kbId: string, entityId: string) =>
     request<{
