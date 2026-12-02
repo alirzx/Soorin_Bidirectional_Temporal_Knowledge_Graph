@@ -10,10 +10,13 @@ from dataclasses import dataclass
 import ipaddress
 import re
 from typing import Any, Iterable, Mapping
-from urllib.parse import urlsplit
 
 from soorin.identity.normalization import IdentityNormalizationError, normalize_entity_value, normalize_hostname, normalize_principal, normalize_text
-from .soc_entities import FIELD_TYPES, SKIP_REGEX_FIELDS, UNSTRUCTURED_FIELDS
+from soorin.contracts.storage_policy import bounded_source_name, safe_uri
+from .soc_entities import (
+    DESTINATION_ENDPOINT_FIELDS, FIELD_TYPES, SKIP_REGEX_FIELDS, SOURCE_ENDPOINT_FIELDS,
+    UNSTRUCTURED_FIELDS, observation_role,
+)
 
 MITRE_RE = re.compile(r"\bT\d{4}(?:\.\d{3})?\b", re.IGNORECASE)
 HASH_RE = re.compile(r"\b(?:[0-9a-fA-F]{64}|[0-9a-fA-F]{40}|[0-9a-fA-F]{32})\b")
@@ -37,6 +40,7 @@ class ExtractionResult:
     timestamp_context: str | None
     provenance: Mapping[str, str]
     original_value: str
+    semantic_role: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,10 +105,10 @@ def _normalize(entity_type: str, raw: str, field: str) -> str:
         if leaf in {"domain", "fqdn"}:
             return normalize_hostname(raw)
         if leaf == "url":
-            parsed = urlsplit(raw)
-            if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-                raise IdentityNormalizationError("invalid URL")
-            return raw.strip()
+            url = safe_uri(raw, schemes=("http", "https"))
+            if not url:
+                raise IdentityNormalizationError("invalid or sensitive URL")
+            return url
         if leaf in {"sha256", "sha1", "md5", "hash", "file_hash"}:
             value = raw.casefold()
             lengths = {"sha256": 64, "sha1": 40, "md5": 32}
@@ -124,7 +128,11 @@ def extract_entities(
 
     def add(entity_type: str, raw: str, field: str, method: str, confidence: str, *, normalization_field: str | None = None) -> None:
         try:
-            normalized = _normalize(entity_type, raw, normalization_field or field)
+            effective_field = normalization_field or field
+            is_url = effective_field.rsplit(".", 1)[-1].casefold() == "url"
+            if not is_url and not bounded_source_name(raw):
+                raise IdentityNormalizationError("invalid or sensitive entity value")
+            normalized = _normalize(entity_type, raw, effective_field)
         except (IdentityNormalizationError, ValueError) as exc:
             errors.append(f"{field}: {exc}")
             return
@@ -132,7 +140,7 @@ def extract_entities(
         # field provenance until the normalizer has resolved scope.
         if method == "validated_regex" and any(kind == entity_type and value == normalized for kind, value, _ in found):
             return
-        key = entity_type, normalized, field if entity_type == "IPAddress" else ""
+        key = entity_type, normalized, field
         found.setdefault(key, ExtractionResult(
             entity_type=entity_type,
             normalized_value=normalized,
@@ -142,14 +150,17 @@ def extract_entities(
             extraction_method=method,
             timestamp_context=timestamp_context,
             provenance={"source_field": field, "record": source_record_reference},
-            original_value=raw,
+            original_value=normalized if is_url else raw,
+            semantic_role=observation_role(entity_type, field, method),
         ))
 
     flattened = list(_flatten(data))
     for field, value in flattened:
         leaf = field.rsplit(".", 1)[-1].casefold()
         entity_type = FIELD_TYPES.get(leaf)
-        parts = field.split('.')
+        parts = field.casefold().split(".")
+        if leaf in {"ip", "address"} and (SOURCE_ENDPOINT_FIELDS | DESTINATION_ENDPOINT_FIELDS).intersection(parts[:-1]):
+            entity_type = "IPAddress"
         # Agentic_SOC fusion persists explicit {type,value} objects. Only the
         # reviewed containers and exact type vocabulary select a type.
         if leaf == 'value' and len(parts) >= 3 and parts[-3] in {'entities', 'iocs'}:
@@ -188,20 +199,26 @@ def extract_entities(
             if leaf in SKIP_REGEX_FIELDS or leaf not in UNSTRUCTURED_FIELDS:
                 continue
             for text in _values(value):
-                for match in MITRE_RE.findall(text):
+                prose = URL_RE.sub(" ", text)
+                if prose.strip() and not bounded_source_name(prose, limit=4096):
+                    continue
+                for match in MITRE_RE.findall(prose):
                     add("MITRETechnique", match, field, "validated_regex", "reported")
-                for match in HASH_RE.findall(text):
-                    add("Indicator", match, "file_hash", "validated_regex", "reported")
                 for match in URL_RE.findall(text):
-                    add("Indicator", match.rstrip(".,;)"), "url", "validated_regex", "reported")
+                    add("Indicator", match.rstrip(".,;)"), field, "validated_regex", "reported", normalization_field="url")
+                # URL query strings and credentials must never be scanned as
+                # standalone hash, path or principal evidence.
+                text = prose
+                for match in HASH_RE.findall(text):
+                    add("Indicator", match, field, "validated_regex", "reported", normalization_field="file_hash")
                 for match in WINDOWS_PRINCIPAL_RE.findall(text):
                     add("UserAccount", match, field, "validated_regex", "reported")
                 for match in TICKET_RE.findall(text):
                     add("Ticket", match.upper(), field, "validated_regex", "reported")
                 for match in WINDOWS_PATH_RE.findall(text):
-                    add("Indicator", match, "file_path", "validated_regex", "reported")
+                    add("Indicator", match, field, "validated_regex", "reported", normalization_field="file_path")
                 for match in POSIX_PATH_RE.findall(text):
-                    add("Indicator", match, "file_path", "validated_regex", "reported")
+                    add("Indicator", match, field, "validated_regex", "reported", normalization_field="file_path")
                 for match in IP_TOKEN_RE.findall(text):
                     try:
                         ipaddress.ip_address(match.strip("[]"))
@@ -210,5 +227,5 @@ def extract_entities(
                     add("IPAddress", match, field, "validated_regex", "reported")
                 # Domains already inside a URL are harmlessly deduplicated by value.
                 for match in DOMAIN_RE.findall(text):
-                    add("Indicator", match, "domain", "validated_regex", "reported")
+                    add("Indicator", match, field, "validated_regex", "reported", normalization_field="domain")
     return ExtractionBatch(tuple(found.values()), tuple(errors))

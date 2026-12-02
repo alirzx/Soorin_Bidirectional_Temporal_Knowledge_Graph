@@ -30,6 +30,7 @@ class IdentityInput:
     observed_value: str
     authoritative_id: str | None = None
     scope: str | None = None
+    source_scoped_provisional: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,6 +48,7 @@ def canonical_key(
     *, tenant_id: str, source_system: str, source_instance: str, entity_type: str,
     authoritative_id: str | None = None, normalized_value: str | None = None,
     scope: str | None = None, provisional: bool = False,
+    source_scoped_provisional: bool = False,
 ) -> str:
     tenant = normalize_text(tenant_id).casefold()
     source = normalize_text(source_system).casefold()
@@ -66,6 +68,8 @@ def canonical_key(
         "scope": normalize_text(scope).casefold() if scope else None,
         "provisional": bool(provisional or not authority),
     }
+    if not authority and source_scoped_provisional:
+        payload.update(source_system=source, source_instance=instance, key_version="source-scoped-v2")
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     digest = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
     return f"soorin:{etype.casefold()}:{digest}"
@@ -81,6 +85,7 @@ def resolve_identity(item: IdentityInput, *, known_aliases: Iterable[IdentityDec
         key = canonical_key(
             tenant_id=item.tenant_id, source_system=item.source_system, source_instance=item.source_instance,
             entity_type=item.entity_type, normalized_value=normalized, provisional=True,
+            source_scoped_provisional=item.source_scoped_provisional,
         )
         return IdentityDecision(key, normalized, "ambiguous", False, "network-scoped identity is missing scope")
     if authoritative_id:
@@ -92,12 +97,13 @@ def resolve_identity(item: IdentityInput, *, known_aliases: Iterable[IdentityDec
     key = canonical_key(
         tenant_id=item.tenant_id, source_system=item.source_system, source_instance=item.source_instance,
         entity_type=item.entity_type, normalized_value=normalized, scope=item.scope, provisional=True,
+        source_scoped_provisional=item.source_scoped_provisional,
     )
     candidates = tuple(sorted({decision.canonical_key for decision in known_aliases if decision.normalized_value == normalized}))
     if needs_authority:
         reason = "authoritative identifier missing; alias-only identity requires review"
         status = "ambiguous" if candidates else "provisional"
     else:
-        reason = "normalized tenant-scoped value; no automatic cross-source merge"
+        reason = "normalized value without trusted identity authority"
         status = "provisional"
     return IdentityDecision(key, normalized, status, False, reason, candidate_keys=candidates)

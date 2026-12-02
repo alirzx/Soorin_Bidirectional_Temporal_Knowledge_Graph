@@ -80,7 +80,12 @@ class StatementsAdapter:
             ordered_relations.sort(key=lambda item: item.relation_id)
             ordered_facts.sort(key=lambda item: item.fact_id)
         entities = [[entity.entity_id, entity.entity_type, True] for entity in ordered_entities]
-        aliases = [[entity.entity_id, entity.normalized_value, None] for entity in ordered_entities if entity.normalized_value != entity.entity_id]
+        aliases = [
+            [entity.entity_id, label, None]
+            for entity in ordered_entities
+            for label in dict.fromkeys((entity.normalized_value, *entity.aliases))
+            if label != entity.entity_id
+        ]
         statements: list[list[Any]] = []
 
         evidence_entities: dict[str, str] = {}

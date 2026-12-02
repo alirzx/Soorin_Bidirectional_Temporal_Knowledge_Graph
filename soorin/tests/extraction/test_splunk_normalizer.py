@@ -110,6 +110,55 @@ class SplunkNormalizerTests(unittest.TestCase):
         self.assertIsNone(address.scope)
 
 
+    def test_source_roles_evidence_and_raw_authority(self):
+        raw = {
+            "alert_row_id": "alert-roles", "event_time": "2026-01-01T10:00:00Z",
+            "raw_event": {"src_endpoint": {"ip": "192.0.2.10", "hostname": "client.example"},
+                          "dst_ip": "192.0.2.10", "dest_host": "server.example",
+                          "host": "sensor.example", "network_scope": "vpc-roles"},
+        }
+        payload = {"src_ip": "192.0.2.99", "event_time": "2026-01-01T11:00:00Z",
+                   "description": "Mentioned 192.0.2.30", "iocs": [{"type": "ip", "value": "192.0.2.40"}]}
+        out = normalize_llm_payload(payload, tenant_id="t", source_instance="splunk-a", raw_record=raw)
+        event = out.event
+        evidence = {item.evidence_id: item.field_path for item in event.evidence}
+        entities = {item.entity_id: item for item in event.entities}
+        self.assertEqual(event.event_time, "2026-01-01T10:00:00.000000Z")
+        self.assertIn("enriched_observation_conflicts_with_source", out.warnings)
+        self.assertNotIn("192.0.2.99", {item.normalized_value for item in event.entities})
+        source, = [rel for rel in event.relations if rel.relation_type == "ORIGINATED_FROM"]
+        destination, = [fact for fact in event.facts if fact.predicate == "destination address"]
+        self.assertEqual(source.object_entity_id, destination.object_entity_id)
+        self.assertEqual(entities[source.object_entity_id].scope, "vpc-roles")
+        self.assertEqual([evidence[eid] for eid in source.evidence_ids], ["raw_record.raw_event.src_endpoint.ip"])
+        self.assertEqual([evidence[eid] for eid in destination.evidence_ids], ["raw_record.raw_event.dst_ip"])
+        self.assertEqual({fact.predicate for fact in event.facts},
+                         {"destination address", "source host", "destination host", "mentions entity", "references indicator"})
+        self.assertTrue(all(fact.valid_from == event.event_time for fact in event.facts))
+
+    def test_display_labels_protect_secrets_and_provisional_identity_is_source_scoped(self):
+        from soorin.adapters.utopia.statements_adapter import StatementsAdapter
+
+        raw = {"alert_row_id": "alert-1", "_time": "2026-01-01T00:00:00Z",
+               "title": "Synthetic Password Spray", "src_ip": "192.0.2.10",
+               "source_uri": "https://example.test/events?token=hidden-source"}
+        payload = {"iocs": [{"type": "url", "value": "https://example.test/path?api_key=hidden-ioc"}],
+                   "description": "password=secret.example",
+                   "alert_fields": {"user": "LAB\\Analyst"}}
+        events = [normalize_llm_payload(payload, tenant_id="t", source_instance=source, raw_record=raw).event
+                  for source in ("source-a", "source-b")]
+        addresses = [next(entity.entity_id for entity in event.entities if entity.entity_type == "IPAddress")
+                     for event in events]
+        self.assertEqual(len(set(addresses)), 2)
+        for event in events:
+            rendered = StatementsAdapter().render(event)
+            self.assertIn("Synthetic Password Spray", {alias[1] for alias in rendered["n"]})
+            serialized = json.dumps(rendered)
+            for value in ("hidden-source", "hidden-ioc", "secret.example"):
+                self.assertNotIn(value, serialized)
+            self.assertIn("https://example.test/path", serialized)
+
+
 if __name__ == "__main__":
     unittest.main()
 

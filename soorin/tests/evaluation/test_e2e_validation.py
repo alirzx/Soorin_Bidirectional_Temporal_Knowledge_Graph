@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import unittest
 
 from soorin.e2e.local_validation import DEFAULT_FIXTURE, _graph_assertions, build_report, select_isolated_api
@@ -22,6 +23,28 @@ class E2EValidationTests(unittest.TestCase):
         ):
             with self.subTest(url=url), self.assertRaises(ValueError):
                 select_isolated_api(url)
+
+    def test_fixture_qualified_user_survives_normalization_and_statements(self):
+        from soorin.adapters.splunk import normalize_llm_payload
+        from soorin.adapters.utopia.statements_adapter import StatementsAdapter
+
+        row = json.loads(DEFAULT_FIXTURE.read_text())["records"][0]
+        event = normalize_llm_payload(
+            row["llm_payload"], raw_record=row["raw_record"],
+            tenant_id=row["tenant_id"], source_instance=row["source_instance"],
+        ).event
+        user, = [item for item in event.entities if item.entity_type == "UserAccount"]
+        self.assertEqual(user.normalized_value, "e2e\\analyst")
+        link, = [item for item in event.relations if item.relation_type == "INVOLVES_USER"]
+        self.assertEqual(link.object_entity_id, user.entity_id)
+        self.assertEqual(link.confidence_category, "asserted")
+        fields = {item.evidence_id: item.field_path for item in event.evidence}
+        self.assertEqual([fields[eid] for eid in link.evidence_ids], ["llm_payload.alert_fields.user"])
+        published = StatementsAdapter().render(event)
+        self.assertIn([user.entity_id, "UserAccount", True], published["e"])
+        statement, = [item for item in published["s"] if item[2] == "involves user"]
+        self.assertEqual(statement[3], user.entity_id)
+        self.assertEqual(json.loads(statement[5]["evidence_ids"]), list(link.evidence_ids))
 
     def test_offline_report_is_machine_readable_and_truthful(self):
         args = argparse.Namespace(

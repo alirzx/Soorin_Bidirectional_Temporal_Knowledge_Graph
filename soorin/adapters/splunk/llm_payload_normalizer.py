@@ -6,14 +6,17 @@ report identifiers remain separate. Display names are aliases, not IDs.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 import hashlib
 import json
+import re
 from typing import Any, Iterable, Mapping
 
-from soorin.contracts import CanonicalEntity, EvidenceReference, KnowledgeRelation, SecurityKnowledgeEvent
+from soorin.contracts import CanonicalEntity, EvidenceReference, KnowledgeRelation, SecurityKnowledgeEvent, TemporalFact
+from soorin.contracts.storage_policy import bounded_source_name, minimize, safe_uri
 from soorin.extraction import extract_entities
+from soorin.extraction.soc_entities import DESTINATION_ENDPOINT_FIELDS, FIELD_TYPES, SOURCE_ENDPOINT_FIELDS, UNSTRUCTURED_FIELDS
 from soorin.identity import IdentityInput, resolve_identity
 
 
@@ -181,6 +184,56 @@ def _source_content(value: Any) -> Any:
     return value
 
 
+
+SOURCE_CONTAINERS = ("raw_alert", "raw_event", "ocsf_event", "raw_data", "data")
+OBSERVATION_ROOTS = (
+    set(FIELD_TYPES) | UNSTRUCTURED_FIELDS | SOURCE_ENDPOINT_FIELDS | DESTINATION_ENDPOINT_FIELDS
+    | {"alert_fields", "annotations", "assets", "entities", "iocs"}
+)
+DIRECTIONAL = {"source_address", "destination_address", "source_host", "destination_host"}
+AUTHORITY_ROLES = DIRECTIONAL | {"host", "user"}
+ROLE_PRIORITY = {"source_address": 0, "destination_address": 0, "host": 0, "user": 0,
+                 "source_host": 0, "destination_host": 0, "technique": 1}
+
+
+def _observation_layers(record: Mapping[str, Any], prefix: str = "raw_record"):
+    """Read each actual source wrapper once, keeping the original field path."""
+    yield prefix, record
+    for key in (SOURCE_CONTAINERS + ("alert",) if prefix == "raw_record" else SOURCE_CONTAINERS):
+        nested = record.get(key)
+        if key == "raw_data" and isinstance(nested, str):
+            from soorin.contracts.json_input import load_object
+            nested = load_object(nested)
+        if isinstance(nested, Mapping):
+            yield from _observation_layers(nested, f"{prefix}.{key}")
+
+
+def _structured_scope(raw: Mapping[str, Any], layer: Mapping[str, Any], field: str) -> str | None:
+    leaf = field.rsplit(".", 1)[-1]
+    for source in (layer, raw):
+        scopes = source.get("network_scopes")
+        scope = (scopes.get(field) or scopes.get(leaf)) if isinstance(scopes, Mapping) else None
+        if scope is not None:
+            if not isinstance(scope, str):
+                raise NormalizationError("invalid_network_scope", "network scope must be a string")
+            return bounded_source_name(scope)
+        scope = _first(source, "network_scope", "network_id", "vpc_id", "subnet_id")
+        if scope:
+            return bounded_source_name(scope)
+    return None
+
+
+def _safe_attributes(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {key: _safe_attributes(item) for key, item in minimize(value).items()
+                if re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", str(key))}
+    if isinstance(value, (tuple, list)):
+        return [_safe_attributes(item) for item in value[:32]]
+    if isinstance(value, str):
+        return bounded_source_name(value, limit=512)
+    return value
+
+
 def normalize_llm_payload(
     value: Mapping[str, Any] | str | None, *, tenant_id: str, source_instance: str,
     raw_record: Mapping[str, Any] | None = None, observed_at: str | None = None,
@@ -205,9 +258,14 @@ def normalize_llm_payload(
 
     classification = classify_source_record(raw, payload)
     source_record_id = classification.primary_id
-    merged = {**raw, **payload}
-    event_time = _first(payload, "event_time") or _first(raw, "event_time")
-    alert_time = _first(payload, "alert_time") or _first(raw, "alert_time", "_time", "created_at") or event_time
+    raw_event_time = _first(raw, "event_time")
+    raw_alert_time = _first(raw, "alert_time", "_time", "created_at")
+    event_time = raw_event_time or _first(payload, "event_time")
+    alert_time = raw_alert_time or _first(payload, "alert_time") or event_time
+    for authoritative, enriched in ((raw_event_time, _first(payload, "event_time")),
+                                    (raw_alert_time, _first(payload, "alert_time"))):
+        if authoritative and enriched and authoritative != enriched:
+            warnings.append("enriched_timestamp_conflicts_with_source")
     if not event_time:
         if not alert_time:
             raise NormalizationError("missing_timestamp", "event_time and alert_time are both absent")
@@ -221,8 +279,6 @@ def normalize_llm_payload(
     processing_time = recorded_at or observed_at or _now()
     source_revision_id = _first(raw, "source_revision_id", "revision_id", "revision", "_version")
 
-    extracted = extract_entities(merged, source_record_reference=source_record_id, timestamp_context=event_time)
-    warnings.extend(f"extraction:{error}" for error in extracted.errors)
     entity_rows: list[CanonicalEntity] = []
     entity_by_pair: dict[tuple[str, str, str | None], CanonicalEntity] = {}
 
@@ -231,9 +287,16 @@ def normalize_llm_payload(
         pair = entity_type, decision.normalized_value, None
         if pair in entity_by_pair:
             return entity_by_pair[pair]
+        display = None
+        if entity_type == "SecurityAlert":
+            display = bounded_source_name(_first(raw, "alert_title", "title"), limit=512)
+            display = display or bounded_source_name(_first(payload, "alert_title", "title"), limit=512)
+        elif entity_type == "DetectionRule":
+            display = bounded_source_name(_first(raw, "rule_name", "search_name"))
         entity = CanonicalEntity(
             decision.canonical_key, entity_type, decision.normalized_value,
             source_identifiers={authority_name: identifier}, attributes={"identity_status": decision.status},
+            aliases=(display,) if display and display != decision.normalized_value else (),
         )
         entity_rows.append(entity)
         entity_by_pair[pair] = entity
@@ -260,49 +323,26 @@ def normalize_llm_payload(
         "notable_id", "source_guid", "source_event_id", "event_id", "detection_id", "rule_id", "case_id",
         "soc_case_id", "investigation_run_id", "run_id", "report_id", "ticket_id", "jira_key",
     }
-    for result in extracted.entities:
-        scopes = raw.get("network_scopes", {})
-        scope = None
-        if result.entity_type == "IPAddress":
-            if isinstance(scopes, Mapping):
-                scope = scopes.get(result.source_field) or scopes.get(result.source_field.rsplit(".", 1)[-1])
-            scope = scope or _first(raw, "network_scope", "network_id", "vpc_id", "subnet_id")
-            if scope is not None and not isinstance(scope, str):
-                raise NormalizationError("invalid_network_scope", "network scope must be a string")
-        pair = result.entity_type, result.normalized_value, scope
-        if pair in entity_by_pair:
-            continue
-        leaf = result.source_field.rsplit(".", 1)[-1].casefold()
-        # alert_id is handled by the explicit producer contract above, never
-        # by generic field extraction.
-        if leaf == "alert_id":
-            continue
-        authoritative = result.original_value if leaf in authoritative_fields else None
-        decision = resolve_identity(IdentityInput(
-            tenant_id, "splunk", source_instance, result.entity_type, result.normalized_value, authoritative, scope,
-        ))
-        entity = CanonicalEntity(
-            decision.canonical_key, result.entity_type, decision.normalized_value,
-            source_identifiers={leaf: result.original_value} if authoritative else {},
-            aliases=(result.original_value,) if not authoritative and result.original_value != decision.normalized_value else (),
-            scope=scope, provisional=not decision.automatic,
-            attributes={"source_field": result.source_field, "identity_status": decision.status},
-        )
-        entity_rows.append(entity)
-        entity_by_pair[pair] = entity
-
     evidence_id = f"splunk:{source_record_id}"
-    relations: list[KnowledgeRelation] = []
+    facts: list[TemporalFact] = []
+    relations_by_key: dict[tuple[str, str, str], KnowledgeRelation] = {}
 
-    def relate(subject: CanonicalEntity, relation_type: str, obj: CanonicalEntity) -> None:
+    def relate(subject: CanonicalEntity, relation_type: str, obj: CanonicalEntity, *,
+               paths: tuple[str, ...] = (), confidence: str | None = None) -> None:
         if subject.entity_id == obj.entity_id:
             return
-        seed = f"{subject.entity_id}|{relation_type}|{obj.entity_id}"
-        relations.append(KnowledgeRelation(
-            "rel:" + hashlib.sha256(seed.encode()).hexdigest(), relation_type, subject.entity_id, obj.entity_id,
-            confidence_category="asserted" if relation_type in {"CORRELATED_WITH", "MAPPED_TO_TECHNIQUE", "PART_OF_CASE"} else "observed",
-            valid_from=event_time, evidence_ids=(evidence_id,),
-        ))
+        key = subject.entity_id, relation_type, obj.entity_id
+        existing = relations_by_key.get(key)
+        if existing:
+            paths = tuple(dict.fromkeys((*existing.evidence_ids, *paths)))
+        relations_by_key[key] = KnowledgeRelation(
+            "rel:" + hashlib.sha256("|".join(key).encode()).hexdigest(),
+            relation_type, subject.entity_id, obj.entity_id,
+            confidence_category=confidence or (
+                "asserted" if relation_type in {"CORRELATED_WITH", "MAPPED_TO_TECHNIQUE", "PART_OF_CASE"} else "observed"
+            ),
+            valid_from=event_time, evidence_ids=paths or (evidence_id,),
+        )
 
     notable = explicit.get("SplunkNotable")
     if anchor.entity_type == "SecurityAlert" and notable:
@@ -315,23 +355,108 @@ def normalize_llm_payload(
         relate(evidence_anchor, "SUPPORTED_BY", source_event)
     if explicit.get("DetectionRule") and evidence_anchor.entity_type in {"SecurityAlert", "SplunkNotable"}:
         relate(evidence_anchor, "DETECTED_BY", explicit["DetectionRule"])
-    relation_map = {
-        "Host": "OBSERVED_ON", "IPAddress": "ORIGINATED_FROM", "UserAccount": "INVOLVES_USER",
-        "MITRETechnique": "MAPPED_TO_TECHNIQUE", "SOCCase": "PART_OF_CASE",
-    }
-    already_linked = {entity.entity_id for entity in explicit.values()} | {entity.entity_id for entity in event_entities}
-    for entity in entity_rows:
-        if entity.entity_id not in already_linked and entity.entity_type in relation_map:
-            relate(evidence_anchor, relation_map[entity.entity_type], entity)
+    field_evidence: dict[str, str] = {}
+    observations = []
+    for prefix, layer in (*_observation_layers(raw_record or {}), ("llm_payload", payload)):
+        selected = {key: val for key, val in layer.items() if key.casefold() in OBSERVATION_ROOTS}
+        extracted = extract_entities(selected, source_record_reference=source_record_id, timestamp_context=event_time)
+        if extracted.errors:
+            warnings.append("extraction:invalid_or_unsupported_observation")
+        for result in extracted.entities:
+            path = f"{prefix}.{result.source_field}"
+            if len(path) <= 144 and re.fullmatch(r"[a-zA-Z0-9_.-]+", path):
+                observations.append((prefix, path, layer, result))
+    observations.sort(key=lambda row: (
+        row[0] == "llm_payload", ROLE_PRIORITY.get(row[3].semantic_role, 2),
+        row[3].extraction_method != "structured_field", row[1], row[3].normalized_value,
+    ))
+    raw_roles: dict[str, set[str]] = {}
+    for prefix, _, _, result in observations:
+        if prefix != "llm_payload" and result.semantic_role in AUTHORITY_ROLES:
+            raw_roles.setdefault(result.semantic_role, set()).add(result.normalized_value)
 
-    for ticket in [entity for entity in entity_rows if entity.entity_type == "Ticket"]:
-        ticket_subject = case or explicit.get("SecurityAlert")
-        if ticket_subject:
-            relate(ticket_subject, "TRACKED_BY_TICKET", ticket)
-        else:
-            # A notable is not an alert/case. Retain the ticket identity and
-            # report the unmappable association; never invent a broader axiom.
+    open_evidence: dict[tuple[str, str], tuple[str, set[str]]] = {}
+    semantic_observations = 0
+    for prefix, path, layer, result in observations:
+        enriched = prefix == "llm_payload"
+        role = result.semantic_role
+        leaf = result.source_field.rsplit(".", 1)[-1].casefold()
+        if leaf == "alert_id":
+            continue
+        if enriched and role in raw_roles:
+            if result.normalized_value not in raw_roles[role]:
+                warnings.append("enriched_observation_conflicts_with_source")
+            continue
+        scope = None
+        if result.entity_type == "IPAddress" and not enriched and result.extraction_method == "structured_field":
+            scope = _structured_scope(raw, layer, result.source_field)
+        authoritative = result.original_value if leaf in authoritative_fields and (not enriched or result.entity_type == "Ticket") else None
+        pair = result.entity_type, result.normalized_value, scope
+        if result.entity_type in explicit and (authoritative or result.entity_type == "DetectionRule"):
+            continue
+        if result.entity_type == "SecurityEvent" and leaf in authoritative_fields:
+            continue
+        entity = entity_by_pair.get(pair)
+        # Keep the existing Statements budgets. Rank structured source roles
+        # first and report omitted lower-priority observations deterministically.
+        if semantic_observations >= 32 or (path not in field_evidence and len(field_evidence) >= 16):
+            warnings.append("observation_budget_reached")
+            continue
+        if entity is None:
+            decision = resolve_identity(IdentityInput(
+                tenant_id, "splunk", source_instance, result.entity_type, result.normalized_value,
+                authoritative, scope, source_scoped_provisional=True,
+            ))
+            entity = CanonicalEntity(
+                decision.canonical_key, result.entity_type, decision.normalized_value,
+                source_identifiers={leaf: result.original_value} if authoritative else {},
+                aliases=(result.original_value,) if not authoritative and result.original_value != decision.normalized_value else (),
+                scope=scope, provisional=not decision.automatic,
+                attributes={"source_field": path, "identity_status": decision.status},
+            )
+            entity_rows.append(entity)
+            entity_by_pair[pair] = entity
+        field_id = field_evidence.setdefault(path, "splunk-field:" + hashlib.sha256(
+            f"{source_record_id}\0{path}".encode()
+        ).hexdigest())
+        semantic_observations += 1
+        supported_anchor = evidence_anchor.entity_type in {"SecurityAlert", "SplunkNotable"}
+        if entity.entity_type == "Ticket":
+            ticket_subject = case or explicit.get("SecurityAlert")
+            if ticket_subject:
+                relate(ticket_subject, "TRACKED_BY_TICKET", entity, paths=(field_id,))
+                continue
             warnings.append("ticket_link_requires_alert_or_case")
+        if entity.entity_id == evidence_anchor.entity_id:
+            continue
+        if supported_anchor:
+            reviewed = {
+                "host": "OBSERVED_ON", "source_address": "ORIGINATED_FROM",
+                "user": "INVOLVES_USER", "technique": "MAPPED_TO_TECHNIQUE",
+            }.get(role)
+            if reviewed and (not enriched or role in {"user", "technique"}):
+                relate(evidence_anchor, reviewed, entity, paths=(field_id,),
+                       confidence="asserted" if enriched or role == "technique" else "observed")
+                continue
+        predicate = {
+            "source_address": "reported source address" if enriched else "source address",
+            "destination_address": "reported destination address" if enriched else "destination address",
+            "source_host": "reported source host" if enriched else "source host",
+            "destination_host": "reported destination host" if enriched else "destination host",
+            "host": "reported host", "user": "reported user", "technique": "reported technique",
+            "indicator": "references indicator", "mention": "mentions entity", "address": "unspecified address",
+        }.get(role, "reported entity")
+        confidence = "asserted" if enriched or role not in DIRECTIONAL else "observed"
+        _, paths = open_evidence.setdefault((predicate, entity.entity_id), (confidence, set()))
+        paths.add(field_id)
+
+    for (predicate, object_id), (confidence, paths) in open_evidence.items():
+        key = f"{evidence_anchor.entity_id}|{predicate}|{object_id}"
+        facts.append(TemporalFact(
+            "fact:" + hashlib.sha256(key.encode()).hexdigest(), evidence_anchor.entity_id,
+            predicate, processing_time, object_entity_id=object_id, valid_from=event_time,
+            evidence_ids=tuple(sorted(paths)), confidence_category=confidence,
+        ))
 
     identifiers = {
         "soc_alert_id": classification.soc_alert_id, "notable_id": classification.notable_id,
@@ -345,7 +470,10 @@ def normalize_llm_payload(
         "source_record_id": source_record_id, "source_record_type": classification.primary_type,
         "identifiers": {key: value for key, value in identifiers.items() if value not in (None, [], ())},
         "event_time": event_time, "alert_time": alert_time,
-        "event_time_source": payload.get("event_time_source") or raw.get("event_time_source") or "unknown",
+        "event_time_source": (
+            bounded_source_name(_first(raw, "event_time_source")) or "raw_record" if raw_event_time
+            else bounded_source_name(_first(payload, "event_time_source")) or "unknown"
+        ),
     }
     reported_keys = (
         "severity", "finding_count", "risk_score", "risk_object", "risk_object_type", "entity", "entity_type",
@@ -354,33 +482,39 @@ def normalize_llm_payload(
     reported = {key: payload[key] for key in reported_keys if key in payload}
     analyst = _mapping(raw.get("analyst_labels"), "analyst_labels", allow_missing=True)
     retrieval_hints = {"investigation_hint": payload.get("investigation_hint")} if payload.get("investigation_hint") else {}
-    from soorin.contracts.storage_policy import minimize
-    attributes = minimize({
-        "verified_source_metadata": verified, "reported_observations": reported, "analyst_assertions": analyst,
-        "retrieval_hints": retrieval_hints,
+    attributes = {
+        "verified_source_metadata": verified,
+        "reported_observations": _safe_attributes(reported), "analyst_assertions": _safe_attributes(analyst),
         "semantic_caveats": {
             "risk_score": "vendor accumulated risk; not a probability",
             "rule_configuration": "current configuration may differ from fire-time configuration",
             "investigation_hint": "retrieval guidance; not evidence",
         },
-    })
+    }
     # Titles are source descriptions, never identity authority. Preserve only
     # explicitly named title fields as a bounded, versioned search projection.
     # The original source checksum remains in evidence; checksum v3 itself is
     # unchanged. Historical retries must replay their original canonical bytes.
-    title = _first(raw, 'alert_title', 'title') or _first(payload, 'alert_title', 'title')
+    title = next(iter(anchor.aliases), None) if anchor.entity_type == "SecurityAlert" else None
+    if not title and anchor.entity_type == "SplunkNotable":
+        title = bounded_source_name(_first(raw, "alert_title", "title"), limit=512)
     if title:
         attributes['searchable_metadata'] = {'version':'soorin.soc.search-metadata.v1',
             'alert_title':' '.join(title.split())[:512]}
-    if "ticket_link_requires_alert_or_case" in warnings:
-        attributes["normalization_warnings"] = ["ticket_link_requires_alert_or_case"]
+    if warnings:
+        attributes["normalization_warnings"] = sorted(set(warnings))
     evidence_content = _source_content({"raw_record": raw, "llm_payload": payload})
     evidence = EvidenceReference(
         evidence_id=evidence_id, source_record_id=source_record_id,
-        field_path="llm_payload" if payload else "raw_record", source_uri=_first(raw, "source_uri", "record_uri"),
+        field_path="llm_payload" if payload else "raw_record",
+        source_uri=safe_uri(_first(raw, "source_uri", "record_uri"), schemes=("http", "https", "splunk")),
         observed_at=source_observed_at, source_system="splunk", source_instance=source_instance,
         source_event_ids=classification.source_event_ids, source_revision_id=source_revision_id,
         checksum=hashlib.sha256(json.dumps(evidence_content, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest(),
+    )
+    provenance = tuple(
+        replace(evidence, evidence_id=field_id, field_path=path, source_uri=None, checksum=None)
+        for path, field_id in sorted(field_evidence.items())
     )
     source_references = tuple(dict.fromkeys(identifier for identifier in (
         classification.soc_alert_id, classification.notable_id, *classification.source_event_ids,
@@ -392,7 +526,8 @@ def normalize_llm_payload(
         event_id=f"splunk:{tenant_id}:{source_instance}:{classification.primary_type}:{source_record_id}",
         event_type=classification.event_type, event_time=event_time, observed_at=source_observed_at,
         recorded_at=processing_time, processed_at=processing_time, source_revision_id=source_revision_id,
-        delivery_id=delivery_id, entities=tuple(entity_rows), relations=tuple(relations), evidence=(evidence,),
+        delivery_id=delivery_id, entities=tuple(entity_rows), relations=tuple(relations_by_key.values()), facts=tuple(facts),
+        evidence=(evidence, *provenance),
         attributes=attributes,
         vendor_fields={},  # Source bytes remain at their authority; checksum preserves provenance.
         source_references=source_references,
