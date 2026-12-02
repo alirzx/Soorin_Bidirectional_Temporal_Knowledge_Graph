@@ -99,7 +99,9 @@ def _diverse(index, variant):
     if variant == 3:
         return _alert(index, {"raw_event": {"host": host.value, "src_ip": ip.value}},
                       [("observed on", host, "raw_record.raw_event.host"),
-                       ("originated from", ip, "raw_record.raw_event.src_ip")],
+                       ("originated from", ip, "raw_record.raw_event.src_ip"),
+                       ("reported host", Entity("Host", "different.example"), "llm_payload.host"),
+                       ("reported source address", Entity("IPAddress", "198.51.100.40"), "llm_payload.src_ip")],
                       payload={"host": "different.example", "src_ip": "198.51.100.40"})
     if variant == 4:
         technique = Entity("MITRETechnique", "T1110.003")

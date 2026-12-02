@@ -197,6 +197,26 @@ ROLE_PRIORITY = {"source_address": 0, "destination_address": 0, "host": 0, "user
                  "source_host": 0, "destination_host": 0, "technique": 1}
 
 
+
+def _reviewed_observation_path(field: str) -> bool:
+    parts = field.casefold().split(".")
+    if parts[0] == "alert_fields":
+        parts = parts[1:]
+    if len(parts) == 1:
+        return parts[0] in FIELD_TYPES or parts[0] in UNSTRUCTURED_FIELDS
+    if len(parts) == 2:
+        if parts[0] == "annotations":
+            return parts[1] in {"mitre_attack", "mitre_techniques", "technique_id"}
+        if parts[0] in SOURCE_ENDPOINT_FIELDS or parts[0] in DESTINATION_ENDPOINT_FIELDS:
+            return parts[1] in {"address", "ip", "ipaddress", "ip_address", "host", "hostname"}
+    if len(parts) == 3 and parts[1].isdigit():
+        if parts[0] in {"entities", "iocs"}:
+            return parts[2] == "value"
+        if parts[0] == "assets":
+            return parts[2] in {"entity", "host", "hostname", "username", "user", "ip", "ip_address"}
+    return False
+
+
 def _observation_layers(record: Mapping[str, Any], prefix: str = "raw_record"):
     """Read each actual source wrapper once, keeping the original field path."""
     yield prefix, record
@@ -395,29 +415,38 @@ def normalize_llm_payload(
             warnings.append("extraction:invalid_or_unsupported_observation")
         for result in extracted.entities:
             path = f"{prefix}.{result.source_field}"
-            if len(path) <= 144 and re.fullmatch(r"[a-zA-Z0-9_.-]+", path):
+            if len(path) <= 144 and re.fullmatch(r"[a-zA-Z0-9_.-]+", path) and _reviewed_observation_path(result.source_field):
                 observations.append((prefix, path, layer, result))
+            else:
+                warnings.append("extraction:unsupported_observation_path")
     observations.sort(key=lambda row: (
         row[0] == "llm_payload", ROLE_PRIORITY.get(row[3].semantic_role, 2),
         row[3].extraction_method != "structured_field", row[1], row[3].normalized_value,
     ))
     raw_roles: dict[str, set[str]] = {}
-    for prefix, _, _, result in observations:
-        if prefix != "llm_payload" and result.semantic_role in AUTHORITY_ROLES:
-            raw_roles.setdefault(result.semantic_role, set()).add(result.normalized_value)
+    first_for_role, remaining = [], []
+    for row in observations:
+        prefix, _, _, result = row
+        role = result.semantic_role
+        if prefix != "llm_payload" and role in AUTHORITY_ROLES:
+            (remaining if role in raw_roles else first_for_role).append(row)
+            raw_roles.setdefault(role, set()).add(result.normalized_value)
+        else:
+            remaining.append(row)
 
     open_evidence: dict[tuple[str, str], tuple[str, set[str]]] = {}
-    semantic_observations = 0
-    for prefix, path, layer, result in observations:
+    selected_observations = set()
+    for prefix, path, layer, result in (*first_for_role, *remaining):
         enriched = prefix == "llm_payload"
         role = result.semantic_role
         leaf = result.source_field.rsplit(".", 1)[-1].casefold()
         if leaf == "alert_id":
             continue
-        if enriched and role in raw_roles:
-            if result.normalized_value not in raw_roles[role]:
-                warnings.append("enriched_observation_conflicts_with_source")
-            continue
+        alternate = enriched and role in raw_roles
+        if alternate:
+            if result.normalized_value in raw_roles[role]:
+                continue
+            warnings.append("enriched_observation_conflicts_with_source")
         scope = None
         if result.entity_type == "IPAddress" and not enriched and result.extraction_method == "structured_field":
             scope = _structured_scope(raw, layer, result.source_field)
@@ -430,7 +459,9 @@ def normalize_llm_payload(
         entity = entity_by_pair.get(pair)
         # Keep the existing Statements budgets. Rank structured source roles
         # first and report omitted lower-priority observations deterministically.
-        if semantic_observations >= 32 or (path not in field_evidence and len(field_evidence) >= 16):
+        observation_key = (role, pair, enriched)
+        if ((observation_key not in selected_observations and len(selected_observations) >= 32)
+                or (path not in field_evidence and len(field_evidence) >= 16)):
             warnings.append("observation_budget_reached")
             continue
         if entity is None:
@@ -448,7 +479,7 @@ def normalize_llm_payload(
             entity_rows.append(entity)
             entity_by_pair[pair] = entity
         field_id = remember_field(path)
-        semantic_observations += 1
+        selected_observations.add(observation_key)
         supported_anchor = evidence_anchor.entity_type in {"SecurityAlert", "SplunkNotable", "SecurityEvent"}
         if entity.entity_type == "Ticket":
             ticket_subject = case or explicit.get("SecurityAlert")
@@ -463,7 +494,7 @@ def normalize_llm_payload(
                 "host": "OBSERVED_ON", "source_address": "ORIGINATED_FROM",
                 "user": "INVOLVES_USER", "technique": "MAPPED_TO_TECHNIQUE",
             }.get(role)
-            if reviewed and (not enriched or role in {"user", "technique"}):
+            if reviewed and (not enriched or (not alternate and role in {"user", "technique"})):
                 relate(evidence_anchor, reviewed, entity, paths=(field_id,),
                        confidence="asserted" if enriched or role == "technique" else "observed")
                 continue

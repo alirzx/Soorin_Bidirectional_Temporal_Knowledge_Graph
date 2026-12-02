@@ -125,7 +125,9 @@ class SplunkNormalizerTests(unittest.TestCase):
         entities = {item.entity_id: item for item in event.entities}
         self.assertEqual(event.event_time, "2026-01-01T10:00:00.000000Z")
         self.assertIn("enriched_observation_conflicts_with_source", out.warnings)
-        self.assertNotIn("192.0.2.99", {item.normalized_value for item in event.entities})
+        reported, = [fact for fact in event.facts if fact.predicate == "reported source address"]
+        self.assertEqual(entities[reported.object_entity_id].normalized_value, "192.0.2.99")
+        self.assertEqual(reported.confidence_category, "asserted")
         source, = [rel for rel in event.relations if rel.relation_type == "ORIGINATED_FROM"]
         destination, = [fact for fact in event.facts if fact.predicate == "destination address"]
         self.assertEqual(source.object_entity_id, destination.object_entity_id)
@@ -133,8 +135,29 @@ class SplunkNormalizerTests(unittest.TestCase):
         self.assertEqual([evidence[eid] for eid in source.evidence_ids], ["raw_record.raw_event.src_endpoint.ip"])
         self.assertEqual([evidence[eid] for eid in destination.evidence_ids], ["raw_record.raw_event.dst_ip"])
         self.assertEqual({fact.predicate for fact in event.facts},
-                         {"destination address", "source host", "destination host", "mentions entity", "references indicator"})
+                         {"destination address", "source host", "destination host", "mentions entity",
+                          "references indicator", "reported source address"})
         self.assertTrue(all(fact.valid_from == event.event_time for fact in event.facts))
+
+    def test_role_budget_preserves_direction_and_rejects_unreviewed_paths(self):
+        raw = {
+            "alert_row_id": "budget-1", "event_time": "2026-01-01T10:00:00Z",
+            "title": "Synthetic long title " + "A" * 480,
+            "dst_ip": [f"192.0.2.{i}" for i in range(1, 50)] * 3,
+            "src_ip": "198.51.100.10", "source_ip": "198.51.100.10", "host": "sensor.example",
+            "src_endpoint": {"metadata": {"ip": "198.51.100.123"}},
+        }
+        result = normalize_llm_payload(None, tenant_id="t", source_instance="s", raw_record=raw)
+        event = result.event
+        entity_values = {item.entity_id: item.normalized_value for item in event.entities}
+        self.assertNotIn("198.51.100.123", entity_values.values())
+        self.assertIn("observation_budget_reached", result.warnings)
+        source, = [link for link in event.relations if link.relation_type == "ORIGINATED_FROM"]
+        self.assertEqual(entity_values[source.object_entity_id], "198.51.100.10")
+        self.assertEqual(len(source.evidence_ids), 2)
+        self.assertTrue(any(fact.predicate == "destination address" for fact in event.facts))
+        from soorin.adapters.utopia import StatementsAdapter
+        StatementsAdapter().render(event)
 
     def test_equivalent_scope_spellings_share_identity_and_retain_both_roles(self):
         event = normalize_llm_payload(None, tenant_id="t", source_instance="s", raw_record={
