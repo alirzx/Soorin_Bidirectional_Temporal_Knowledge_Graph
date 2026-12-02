@@ -288,7 +288,7 @@ def normalize_llm_payload(
         if pair in entity_by_pair:
             return entity_by_pair[pair]
         display = None
-        if entity_type == "SecurityAlert":
+        if entity_type == "SecurityAlert" or (entity_type == "SplunkNotable" and not classification.soc_alert_id):
             display = bounded_source_name(_first(raw, "alert_title", "title"), limit=512)
             display = display or bounded_source_name(_first(payload, "alert_title", "title"), limit=512)
         elif entity_type == "DetectionRule":
@@ -324,6 +324,24 @@ def normalize_llm_payload(
         "soc_case_id", "investigation_run_id", "run_id", "report_id", "ticket_id", "jira_key",
     }
     evidence_id = f"splunk:{source_record_id}"
+    field_evidence: dict[str, str] = {}
+    source_layers = tuple(_observation_layers(raw_record or {}))
+
+    def remember_field(path: str) -> str:
+        return field_evidence.setdefault(path, "splunk-field:" + hashlib.sha256(
+            f"{source_record_id}\0{path}".encode()
+        ).hexdigest())
+
+    def identity_evidence(identifier: str, *fields: str) -> tuple[str, ...]:
+        for prefix, layer in (*source_layers, ("llm_payload", payload)):
+            for field in fields:
+                current = layer
+                for part in field.split("."):
+                    current = current.get(part) if isinstance(current, Mapping) else None
+                if identifier in _strings(current):
+                    return (remember_field(f"{prefix}.{field}"),)
+        return (evidence_id,)
+
     facts: list[TemporalFact] = []
     relations_by_key: dict[tuple[str, str, str], KnowledgeRelation] = {}
 
@@ -346,18 +364,25 @@ def normalize_llm_payload(
 
     notable = explicit.get("SplunkNotable")
     if anchor.entity_type == "SecurityAlert" and notable:
-        relate(anchor, "CORRELATED_WITH", notable)
+        relate(anchor, "CORRELATED_WITH", notable, paths=identity_evidence(
+            classification.notable_id, "notable_id", "source_guid", "alert_id",
+        ))
     case = explicit.get("SOCCase")
     if case and anchor.entity_type in {"SecurityAlert", "SplunkNotable", "InvestigationRun", "Report"}:
-        relate(anchor, "PART_OF_CASE", case)
+        relate(anchor, "PART_OF_CASE", case, paths=identity_evidence(classification.case_id, "case_id", "soc_case_id"))
     evidence_anchor = anchor if anchor.entity_type in {"SecurityAlert", "SplunkNotable"} else (notable or anchor)
     for source_event in event_entities:
-        relate(evidence_anchor, "SUPPORTED_BY", source_event)
+        relate(evidence_anchor, "SUPPORTED_BY", source_event, paths=identity_evidence(
+            source_event.source_identifiers["source_event_id"], "source_event_ids", "source_event_id",
+            "event_id", "finding.uid", "finding.id",
+        ))
     if explicit.get("DetectionRule") and evidence_anchor.entity_type in {"SecurityAlert", "SplunkNotable"}:
-        relate(evidence_anchor, "DETECTED_BY", explicit["DetectionRule"])
-    field_evidence: dict[str, str] = {}
+        relate(evidence_anchor, "DETECTED_BY", explicit["DetectionRule"], paths=identity_evidence(
+            classification.rule_id, "rule_id", "detection_id", "rule.uid", "rule.id",
+            "finding.rule_uid", "finding.rule_id",
+        ))
     observations = []
-    for prefix, layer in (*_observation_layers(raw_record or {}), ("llm_payload", payload)):
+    for prefix, layer in (*source_layers, ("llm_payload", payload)):
         selected = {key: val for key, val in layer.items() if key.casefold() in OBSERVATION_ROOTS}
         extracted = extract_entities(selected, source_record_reference=source_record_id, timestamp_context=event_time)
         if extracted.errors:
@@ -416,9 +441,7 @@ def normalize_llm_payload(
             )
             entity_rows.append(entity)
             entity_by_pair[pair] = entity
-        field_id = field_evidence.setdefault(path, "splunk-field:" + hashlib.sha256(
-            f"{source_record_id}\0{path}".encode()
-        ).hexdigest())
+        field_id = remember_field(path)
         semantic_observations += 1
         supported_anchor = evidence_anchor.entity_type in {"SecurityAlert", "SplunkNotable"}
         if entity.entity_type == "Ticket":
@@ -445,6 +468,7 @@ def normalize_llm_payload(
             "destination_host": "reported destination host" if enriched else "destination host",
             "host": "reported host", "user": "reported user", "technique": "reported technique",
             "indicator": "references indicator", "mention": "mentions entity", "address": "unspecified address",
+            "affected_host": "reported affected host",
         }.get(role, "reported entity")
         confidence = "asserted" if enriched or role not in DIRECTIONAL else "observed"
         _, paths = open_evidence.setdefault((predicate, entity.entity_id), (confidence, set()))
@@ -485,6 +509,7 @@ def normalize_llm_payload(
     attributes = {
         "verified_source_metadata": verified,
         "reported_observations": _safe_attributes(reported), "analyst_assertions": _safe_attributes(analyst),
+        "retrieval_hints": {},
         "semantic_caveats": {
             "risk_score": "vendor accumulated risk; not a probability",
             "rule_configuration": "current configuration may differ from fire-time configuration",
@@ -495,9 +520,7 @@ def normalize_llm_payload(
     # explicitly named title fields as a bounded, versioned search projection.
     # The original source checksum remains in evidence; checksum v3 itself is
     # unchanged. Historical retries must replay their original canonical bytes.
-    title = next(iter(anchor.aliases), None) if anchor.entity_type == "SecurityAlert" else None
-    if not title and anchor.entity_type == "SplunkNotable":
-        title = bounded_source_name(_first(raw, "alert_title", "title"), limit=512)
+    title = next(iter(anchor.aliases), None) if anchor.entity_type in {"SecurityAlert", "SplunkNotable"} else None
     if title:
         attributes['searchable_metadata'] = {'version':'soorin.soc.search-metadata.v1',
             'alert_title':' '.join(title.split())[:512]}

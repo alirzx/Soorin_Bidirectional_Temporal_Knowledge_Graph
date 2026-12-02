@@ -11,6 +11,7 @@ FIELD_TYPES: dict[str, str] = {
     "dest_host": "Host", "destination_host": "Host",
     "src_ip": "IPAddress", "source_ip": "IPAddress", "clientip": "IPAddress", "ipaddress": "IPAddress",
     "dst_ip": "IPAddress", "dest_ip": "IPAddress", "destination_ip": "IPAddress", "remote_ip": "IPAddress",
+    "ip": "IPAddress", "ip_address": "IPAddress",
     "user": "UserAccount", "username": "UserAccount", "user_name": "UserAccount", "accountname": "UserAccount",
     "principal": "UserAccount", "risk_object": "UserAccount",
     "alert_id": "SecurityAlert", "notable_id": "SplunkNotable", "source_guid": "SplunkNotable",
@@ -60,6 +61,8 @@ def observation_role(entity_type: str, path: str, method: str) -> str:
             return "source_host"
         if leaf in DESTINATION_HOST_FIELDS or DESTINATION_ENDPOINT_FIELDS.intersection(fields[:-1]):
             return "destination_host"
+        if leaf in {"affected_hosts", "affected_assets"}:
+            return "affected_host"
         return "host" if leaf not in {"value", "risk_object", "entity"} else "unspecified"
     if entity_type == "UserAccount" and leaf not in {"value", "risk_object", "entity"}:
         return "user"

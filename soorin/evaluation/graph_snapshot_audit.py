@@ -63,7 +63,7 @@ def audit(snapshot, *, kb_id, hub_threshold=200, include_ids=False):
             samples[key].add(allowed)
 
     entities, evidence, identities = {}, {}, {}
-    observations, duplicates, adjacency = {}, set(), defaultdict(set)
+    duplicates, adjacency = set(), defaultdict(set)
     totals = {}
 
     def scope_rows(collection):
