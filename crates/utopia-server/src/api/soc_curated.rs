@@ -126,11 +126,6 @@ pub async fn ingest(
     let started = std::time::Instant::now();
     let normalized = normalize(&state, id, &headers, raw).await?;
     tracing::debug!(source_id=%id, duration_ms=started.elapsed().as_millis(), "soc.normalized");
-    super::soc_ingestion::ingest(
-        State(state),
-        Path(id),
-        headers,
-        Json(normalized["canonical_event"].clone()),
-    )
-    .await
+    super::soc_ingestion::admit_curated(state, id, headers, normalized["canonical_event"].clone())
+        .await
 }

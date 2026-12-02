@@ -260,6 +260,68 @@ pub async fn ingest(
     headers: HeaderMap,
     Json(event): Json<Value>,
 ) -> ApiResult<Json<Value>> {
+    admit(state, source_id, headers, event, false).await
+}
+
+/// This proof may only be used for events produced by the authenticated
+/// curated adapter. A native canonical-event client supplies its own evidence.
+pub(super) async fn admit_curated(
+    state: AppState,
+    source_id: Uuid,
+    headers: HeaderMap,
+    event: Value,
+) -> ApiResult<Json<Value>> {
+    admit(state, source_id, headers, event, true).await
+}
+
+fn curated_source_proof(event: &Value) -> Option<Value> {
+    if event["source_system"] != "splunk"
+        || !matches!(
+            event["curated_payload_version"].as_str(),
+            None | Some("agentic-soc.splunk.llm-payload.v1")
+        )
+    {
+        return None;
+    }
+    let record = event["source_record_id"].as_str()?;
+    let evidence_id = format!("splunk:{record}");
+    let mut matching = event["evidence"].as_array()?.iter().filter(|item| {
+        item["evidence_id"] == evidence_id
+            && item["source_record_id"] == record
+            && item["source_system"] == event["source_system"]
+            && item["source_instance"] == event["source_instance"]
+            && item["source_revision_id"] == event["source_revision_id"]
+            && matches!(
+                item["field_path"].as_str(),
+                Some("raw_record" | "llm_payload")
+            )
+    });
+    let candidate = matching.next()?;
+    let checksum = candidate["checksum"].as_str()?;
+    if matching.next().is_some()
+        || checksum.len() != 64
+        || !checksum
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    Some(json!([{
+        "evidence_id": evidence_id,
+        "source_record_id": record,
+        "source_system": event["source_system"],
+        "source_instance": event["source_instance"],
+        "checksum": checksum
+    }]))
+}
+
+async fn admit(
+    state: AppState,
+    source_id: Uuid,
+    headers: HeaderMap,
+    event: Value,
+    trusted_curated: bool,
+) -> ApiResult<Json<Value>> {
     let source = utopia_store::sources::get(&state.pool, source_id).await?;
     let token = headers
         .get("authorization")
@@ -329,8 +391,40 @@ pub async fn ingest(
         }
     }
     let proposed = Uuid::now_v7();
-    let (receipt,status):(Uuid,String)=sqlx::query_as("INSERT INTO soorin_ingestion_receipts(id,kb_id,source_id,source_key,checksum,payload,acceptance_run) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(source_id,source_key,checksum) DO UPDATE SET updated_at=now() RETURNING id,status")
-        .bind(proposed).bind(source.kb_id).bind(source_id).bind(key).bind(field(&event,"content_checksum")?).bind(&event).bind(run).fetch_one(&mut *tx).await?;
+    let checksum = field(&event, "content_checksum")?;
+    let prior = if let Some(proof) = trusted_curated
+        .then(|| curated_source_proof(&event))
+        .flatten()
+    {
+        let matches: Vec<(Uuid, String, bool)> = sqlx::query_as(
+            "SELECT id, status, checksum = $5 AS exact
+             FROM soorin_ingestion_receipts
+             WHERE source_id = $1 AND source_key = $2 AND acceptance_run IS NOT DISTINCT FROM $3
+               AND (payload->'evidence') @> $4::jsonb
+               AND (payload->>'source_revision_id') IS NOT DISTINCT FROM $6
+             ORDER BY exact DESC, id LIMIT 2",
+        )
+        .bind(source_id)
+        .bind(&key)
+        .bind(run)
+        .bind(proof)
+        .bind(checksum)
+        .bind(event["source_revision_id"].as_str())
+        .fetch_all(&mut *tx)
+        .await?;
+        match matches.as_slice() {
+            [] => None,
+            [(id, status, _)] | [(id, status, true), ..] => Some((*id, status.clone())),
+            _ => return Err(AppError::Conflict("ambiguous_curated_source_replay".into()).into()),
+        }
+    } else {
+        None
+    };
+    let (receipt,status):(Uuid,String) = match prior {
+        Some(receipt) => receipt,
+        None => sqlx::query_as("INSERT INTO soorin_ingestion_receipts(id,kb_id,source_id,source_key,checksum,payload,acceptance_run) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(source_id,source_key,checksum) DO UPDATE SET updated_at=now() RETURNING id,status")
+            .bind(proposed).bind(source.kb_id).bind(source_id).bind(key).bind(checksum).bind(&event).bind(run).fetch_one(&mut *tx).await?,
+    };
     let existing:Option<(i64,String)>=sqlx::query_as("SELECT j.id,j.status FROM jobs j JOIN soorin_ingestion_receipts r ON r.job_id=j.id WHERE r.id=$1").bind(receipt).fetch_optional(&mut *tx).await?;
     let job = if matches!(status.as_str(), "bound" | "quarantined") || existing.is_some() {
         existing.map(|(id, _)| id)
@@ -1319,5 +1413,38 @@ mod rendering_tests {
             .find(|row| row[2] == "analyst verdict")
             .unwrap();
         assert_eq!(fact[5]["confidence_category"], "asserted");
+    }
+}
+
+#[cfg(test)]
+mod curated_source_proof_tests {
+    use super::{curated_source_proof, json};
+
+    #[test]
+    fn only_a_matching_record_digest_can_be_used_as_replay_proof() {
+        let digest = "a".repeat(64);
+        let mut event = json!({
+            "source_system": "splunk", "source_instance": "synthetic-a",
+            "source_record_id": "alert-1", "source_revision_id": "revision-1",
+            "curated_payload_version": "agentic-soc.splunk.llm-payload.v1",
+            "evidence": [{
+                "evidence_id":"splunk:alert-1", "source_record_id":"alert-1",
+                "source_system":"splunk", "source_instance":"synthetic-a",
+                "source_revision_id":"revision-1", "field_path":"llm_payload", "checksum":digest
+            }]
+        });
+        let proof = curated_source_proof(&event).expect("record proof");
+        assert_eq!(proof[0]["checksum"], digest);
+        let mut wrong = event.clone();
+        wrong["evidence"][0]["field_path"] = json!("llm_payload.src_ip");
+        assert!(curated_source_proof(&wrong).is_none());
+        wrong = event.clone();
+        wrong["evidence"][0]["source_instance"] = json!("synthetic-b");
+        assert!(curated_source_proof(&wrong).is_none());
+        wrong = event.clone();
+        wrong["evidence"][0]["source_revision_id"] = json!("revision-2");
+        assert!(curated_source_proof(&wrong).is_none());
+        event["curated_payload_version"] = json!("agentic-soc.triage-result.v1");
+        assert!(curated_source_proof(&event).is_none());
     }
 }
