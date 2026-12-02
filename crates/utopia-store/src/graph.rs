@@ -1618,20 +1618,20 @@ pub async fn search_entities(
         }
     }
     let rewind = as_of.map(|_| 4);
-    let where_clause = format!(
-        "e.kb_id = $1 AND {visible} AND {matches}",
-        visible = crate::record_axis::entity_visible_at("e", rewind),
-        matches = crate::names::search_condition("e", rewind, Some(2), 3),
-    );
+    let visible = crate::record_axis::entity_visible_at("e", rewind);
+    let matching = crate::names::matching_names(rewind);
     let limit_param = if as_of.is_some() { 5 } else { 4 };
     let offset_param = limit_param + 1;
     let sql = format!(
-        "{} WHERE {where_clause}
-         ORDER BY {exact_match} DESC, degree DESC, name, e.id LIMIT ${limit_param} OFFSET ${offset_param}",
+        "WITH {matching}
+         {} JOIN matching m ON m.id = e.id WHERE e.kb_id = $1 AND {visible}
+         ORDER BY m.exact DESC, degree DESC, name, e.id LIMIT ${limit_param} OFFSET ${offset_param}",
         node_sql(rewind, rewind),
-        exact_match = crate::names::search_condition("e", rewind, None, 3),
     );
-    let count_sql = format!("SELECT count(*) FROM entities e WHERE {where_clause}");
+    let count_sql = format!(
+        "WITH {matching} SELECT count(*) FROM entities e JOIN matching m ON m.id = e.id
+         WHERE e.kb_id = $1 AND {visible}"
+    );
     let mut nodes_query = sqlx::query_as(&sql).bind(kb_id).bind(&pattern).bind(&exact);
     let mut count_query = sqlx::query_scalar(&count_sql)
         .bind(kb_id)

@@ -134,26 +134,37 @@ pub(crate) fn safe_label(value: &str) -> String {
     )
 }
 
-fn visible_values(entity: &str, time: Option<&str>) -> String {
-    let owner = crate::record_axis::owner_at_expr("nf", "subject_id", time, false);
-    let held = crate::record_axis::held_at_expr("nf", "recorded_at", time);
-    let evidence_live = time.map_or_else(
+const STRUCTURED_NAME_PREDICATES: &str =
+    "'soc title','soc case number','soc verdict','has structured attributes'";
+
+const STRUCTURED_LABEL: &str = "CASE
+    WHEN nfe.proposed_predicate = 'soc verdict' THEN 'Triage decision · ' || (nf.object_value->>'value')
+    WHEN nfe.proposed_predicate IN ('soc title', 'soc case number') THEN nf.object_value->>'value'
+    WHEN nfe.proposed_predicate = 'has structured attributes'
+      AND pg_input_is_valid(nf.object_value->>'value', 'jsonb')
+    THEN (nf.object_value->>'value')::jsonb #>> '{searchable_metadata,alert_title}'
+    END";
+
+fn name_evidence_visible(time: Option<&str>) -> String {
+    time.map_or_else(
         || "d.deleted_at IS NULL AND c.superseded_at IS NULL".to_owned(),
         |instant| format!(
             "d.created_at <= {instant} AND (d.deleted_at IS NULL OR d.deleted_at > {instant})
              AND c.created_at <= {instant} AND (c.superseded_at IS NULL OR c.superseded_at > {instant})"
         ),
-    );
+    )
+}
+
+fn visible_values(entity: &str, time: Option<&str>) -> String {
+    let owner = crate::record_axis::owner_at_expr("nf", "subject_id", time, false);
+    let held = crate::record_axis::held_at_expr("nf", "recorded_at", time);
+    let evidence_live = name_evidence_visible(time);
     // Existing SOC snapshots carry labels in evidence-backed structured facts.
     // Read through those facts so retractions and historical ownership apply.
-    let label = "CASE
-        WHEN nr.builtin AND nr.key = 'known_as' THEN nf.object_value->>'value'
-        WHEN nfe.proposed_predicate = 'soc verdict' THEN 'Triage decision · ' || (nf.object_value->>'value')
-        WHEN nfe.proposed_predicate IN ('soc title', 'soc case number') THEN nf.object_value->>'value'
-        WHEN nfe.proposed_predicate = 'has structured attributes'
-          AND pg_input_is_valid(nf.object_value->>'value', 'jsonb')
-        THEN (nf.object_value->>'value')::jsonb #>> '{searchable_metadata,alert_title}'
-        END";
+    let label = format!(
+        "CASE WHEN nr.builtin AND nr.key = '{KNOWN_AS}' THEN nf.object_value->>'value'
+              ELSE {STRUCTURED_LABEL} END"
+    );
     format!(
         "SELECT {label} AS label, nf.recorded_at,
                 CASE nfe.proposed_predicate
@@ -171,7 +182,7 @@ fn visible_values(entity: &str, time: Option<&str>) -> String {
              JOIN chunks c ON c.id = ne.chunk_id AND c.document_id = d.id
              WHERE ne.fact_id = nf.id AND d.external_key LIKE 'statements:soorin-soc-v%:%'
                AND {evidence_live}
-               AND ne.proposed_predicate IN ('soc title','soc case number','soc verdict','has structured attributes')
+               AND ne.proposed_predicate IN ({STRUCTURED_NAME_PREDICATES})
              ORDER BY ne.proposed_predicate LIMIT 1
          ) nfe ON {entity}.canonical_name ~* '{INTERNAL_KEY}' AND nf.predicate_id IS NULL
          WHERE nf.kb_id = {entity}.kb_id AND {owner} = {entity}.id AND {held}
@@ -206,33 +217,53 @@ pub(crate) fn display_at(entity: &str, time: Option<&str>) -> String {
     )
 }
 
-pub(crate) fn search_condition(
-    entity: &str,
-    as_of: Option<usize>,
-    pattern: Option<usize>,
-    exact: usize,
-) -> String {
+/// Find and rank matching identities once per KB. Searching the fact and
+/// evidence sets avoids a lateral evidence lookup for every entity in the KB.
+pub(crate) fn matching_names(as_of: Option<usize>) -> String {
     let time = as_of.map(|n| format!("${n}"));
-    let values = visible_values(entity, time.as_deref());
-    let label_match = pattern.map_or_else(
-        || format!("lower(v.label) = ANY(${exact})"),
-        |param| format!("v.label ILIKE ${param} OR lower(v.label) = ANY(${exact})"),
-    );
-    let canonical = format!("{entity}.canonical_name");
-    let current_name = if as_of.is_none() {
-        let partial = pattern.map_or_else(String::new, |p| format!(" OR {canonical} ILIKE ${p}"));
+    let owner = crate::record_axis::owner_at_expr("nf", "subject_id", time.as_deref(), false);
+    let held = crate::record_axis::facts_held_at("nf", as_of);
+    let evidence_live = name_evidence_visible(time.as_deref());
+    let safe = safe_label("v.label");
+    let canonical = if as_of.is_none() {
         format!(
-            " OR ({} AND (lower({canonical}) = ANY(${exact}){partial}))
-              OR ({canonical} ~* '{INTERNAL_KEY}' AND lower({canonical}) = ANY(${exact}))",
-            safe_label(&canonical),
+            "UNION ALL SELECT e.id, lower(e.canonical_name) = ANY($3) FROM entities e
+              WHERE e.kb_id = $1 AND
+                CASE WHEN lower(e.canonical_name) = ANY($3) AND e.canonical_name ~* '{INTERNAL_KEY}'
+                     THEN true
+                     WHEN e.canonical_name ILIKE $2 OR lower(e.canonical_name) = ANY($3)
+                     THEN {} ELSE false END",
+            safe_label("e.canonical_name"),
         )
     } else {
         String::new()
     };
     format!(
-        "({entity}.id::text = ANY(${exact}){current_name}
-          OR EXISTS (SELECT 1 FROM ({values}) v WHERE {} AND ({label_match})))",
-        safe_label("v.label"),
+        "matching AS (
+            SELECT hits.id, bool_or(hits.exact) AS exact FROM (
+                SELECT v.id, lower(v.label) = ANY($3) AS exact FROM (
+                    SELECT {owner} AS id, nf.object_value->>'value' AS label
+                    FROM facts nf
+                    JOIN relation_types nr ON nr.id = nf.predicate_id AND nr.kb_id = $1
+                    WHERE nf.kb_id = $1 AND {held} AND nf.object_value IS NOT NULL
+                      AND nr.builtin AND nr.key = '{KNOWN_AS}'
+                    UNION ALL
+                    SELECT {owner} AS id, {STRUCTURED_LABEL} AS label
+                    FROM facts nf
+                    JOIN fact_evidence nfe ON nfe.fact_id = nf.id
+                    JOIN documents d ON d.id = nfe.document_id AND d.kb_id = $1
+                    JOIN chunks c ON c.id = nfe.chunk_id AND c.document_id = d.id
+                    JOIN entities e ON e.id = {owner} AND e.kb_id = $1
+                    WHERE nf.kb_id = $1 AND {held} AND nf.object_value IS NOT NULL
+                      AND nf.predicate_id IS NULL AND e.canonical_name ~* '{INTERNAL_KEY}'
+                      AND d.external_key LIKE 'statements:soorin-soc-v%:%' AND {evidence_live}
+                      AND nfe.proposed_predicate IN ({STRUCTURED_NAME_PREDICATES})
+                ) v
+                WHERE CASE WHEN v.label ILIKE $2 OR lower(v.label) = ANY($3) THEN {safe} ELSE false END
+                UNION ALL SELECT e.id, true FROM entities e WHERE e.kb_id = $1 AND e.id::text = ANY($3)
+                {canonical}
+            ) hits GROUP BY hits.id
+        )"
     )
 }
 
