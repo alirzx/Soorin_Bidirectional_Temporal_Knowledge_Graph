@@ -21,6 +21,36 @@ class SplunkNormalizerTests(unittest.TestCase):
         self.assertEqual(len({entity.entity_id for entity in ips}), 2)
         self.assertIn("PART_OF_CASE", {relation.relation_type for relation in event.relations})
 
+    def test_soc_polish_projection_preserves_identity_roles_and_replay(self):
+        raw = {
+            "alert_row_id": "00000000-0000-4000-8000-000000000001", "source_event_id": "fixture-event",
+            "event_time": "2026-10-30T08:30:00+00:00", "event_time_source": "original_event",
+            "alert_time": "2026-11-02T10:00:00+00:00", "source_updated_at": "2026-11-02T11:00:00+00:00",
+            "host": "sensor.example", "src_host": "client.example", "dst_host": "destination.example",
+            "src_ip": ["10.0.0.8", "2001:db8::1"], "dst_ip": "10.0.0.8",
+            "network_scopes": {"src_ip": "vpc-a", "dst_ip": "vpc-b"},
+        }
+        def normalize(record, recorded_at):
+            return normalize_llm_payload({"event_time": "2026-11-01T10:00:00Z"}, tenant_id="t",
+                                         source_instance="s", raw_record=record, recorded_at=recorded_at).event
+
+        first = normalize(raw, "2026-11-03T10:00:00Z")
+        replay = normalize(raw, "2026-11-04T10:00:00Z")
+        revised = normalize(raw | {"source_updated_at": "2026-11-02T12:00:00+00:00"}, "2026-11-04T10:00:00Z")
+        self.assertEqual(first.content_checksum, replay.content_checksum)
+        self.assertNotEqual(first.content_checksum, revised.content_checksum)
+        self.assertEqual(first.event_id, revised.event_id)
+        self.assertEqual(first.event_time, revised.event_time)
+        self.assertEqual(first.event_time, "2026-10-30T08:30:00.000000Z")
+        entities = {entity.entity_id: entity for entity in first.entities}
+        sources = [entities[rel.object_entity_id] for rel in first.relations if rel.relation_type == "ORIGINATED_FROM"]
+        self.assertEqual({(item.normalized_value, item.scope) for item in sources}, {("10.0.0.8", "vpc-a"), ("2001:db8::1", "vpc-a")})
+        dest, = [entities[fact.object_entity_id] for fact in first.facts if fact.predicate == "destination address"]
+        self.assertEqual((dest.normalized_value, dest.scope), ("10.0.0.8", "vpc-b"))
+        self.assertIn("OBSERVED_ON", {rel.relation_type for rel in first.relations})
+        self.assertTrue({"source host", "destination host"}.issubset({fact.predicate for fact in first.facts}))
+        self.assertFalse(any(fact.predicate == "had_ip" for fact in first.facts))
+
     @classmethod
     def setUpClass(cls):
         cls.dataset = json.loads(FIXTURE.read_text(encoding="utf-8"))

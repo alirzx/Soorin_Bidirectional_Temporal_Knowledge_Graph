@@ -15,3 +15,9 @@ Use the narrow allowlist in `services/api/app/services/tkg/projection.py::freeze
 Add fixture tests for parsed OCSF and Splunk aliases, multi-IP records, distinct source and destination Host, unresolved network scope, conflicting enrichment, source mismatch, duplicate delivery, data minimization, exact projected source fields, and stable trusted timestamps. Run read-only Graph Context and exact source-identifier resolution checks, then ingest into a disposable TKG with both versions of the producer. Keep current profile selectors and response DTOs. Deploy TKG first so its graph roles are recognized; confirm the receipt outbox and reconciler on the approved SOC revision before enabling the additional authoritative fields.
 
 Optional additions include available reviewed Host asset identifiers and documented technique names. Those require separate identity and metadata review before influencing graph consolidation.
+
+## Final release polish compatibility
+
+SOC migration 100 marks new automatic snapshots for the reviewed projection. Existing frozen bytes, unversioned snapshots, dependency repairs and operator backfill use the original projection. The curated profile, normalized source key and v3 checksum format carry forward. Source and destination field scopes come only from explicit reported routing scope fields. The Splunk indexer `host` and the connector-derived OCSF `device.name` are excluded from observed Host selection. Effective time prefers a valid original event clock. Attributed fallbacks preserve the distinction from revision and recording time.
+
+The native extraction regression covers repeat checksums, multivalue addresses, separate network scopes, retained source identity, open relationship predicates and an advancing source revision clock. The production procedure and rollback boundary are in Agentic SOC's `docs/architecture/tkg-server55-release.md`.

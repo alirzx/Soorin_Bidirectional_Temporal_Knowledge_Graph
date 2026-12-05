@@ -2,6 +2,8 @@
 
 This is the future operator procedure. Use the approved change window and quote the exact reviewed TKG and SOC revisions in the release record.
 
+This page retains the Graph Quality release history. For the coordinated polish release, verify the approved exact revision pair in its release record and use Agentic SOC's `docs/architecture/tkg-server55-release.md` for the current cutover, aggregate preflight and migration 100. TKG's native Graph APIs and database schema carry forward.
+
 ## Order and image matrix
 
 1. Complete local fresh and preserve-mode acceptance and review the exact feature CI runs.
