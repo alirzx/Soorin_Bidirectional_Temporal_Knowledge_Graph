@@ -5,9 +5,19 @@ server, never from the submitted record. Protocol is one JSON object on stdin.
 """
 import json
 import sys
-from soorin.contracts.json_input import load_object, MAX_INPUT_BYTES
-from soorin.ops.preview import preview
-from soorin.adapters.soc_derived import CASE_PROFILE, TRIAGE_PROFILE, normalize_derived
+try:
+    from soorin.contracts.json_input import load_object, MAX_INPUT_BYTES
+    from soorin.ops.preview import preview
+    from soorin.adapters.soc_derived import CASE_PROFILE, TRIAGE_PROFILE, normalize_derived
+except (ImportError, SyntaxError):
+    if __name__ == '__main__':
+        sys.exit(4)
+    raise
+
+
+class UnsupportedProfile(ValueError):
+    pass
+
 
 MAX_TRANSPORT_BYTES = 2 * MAX_INPUT_BYTES + 16384
 
@@ -18,7 +28,7 @@ def normalize(request):
     if set(request) != {'profile', 'record', 'tenant_id', 'source_system', 'source_instance'}:
         raise ValueError('invalid_adapter_envelope')
     if request['source_system'] != 'splunk' or request['profile'] not in (PROFILE, TRIAGE_PROFILE, CASE_PROFILE):
-        raise ValueError('unsupported_source_profile')
+        raise UnsupportedProfile('unsupported_source_profile')
     if not isinstance(request['record'], dict):
         raise ValueError('record_must_be_object')
     if request['profile'] != PROFILE:
@@ -51,6 +61,8 @@ def main():
         if len(encoded) > MAX_INPUT_BYTES:
             raise ValueError('normalized_output_too_large')
         sys.stdout.buffer.write(encoded)
+    except UnsupportedProfile:
+        sys.exit(3)
     except (ValueError, TypeError, KeyError, RecursionError, AttributeError):
         # Never print exceptions or source values to the app's logs.
         sys.exit(2)

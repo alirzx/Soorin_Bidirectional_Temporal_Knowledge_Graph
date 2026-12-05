@@ -39,6 +39,16 @@ pub async fn bind_tenant(
     Ok(Json(json!({"ok":true})))
 }
 
+pub(super) fn source_key(event: &Value) -> anyhow::Result<String> {
+    Ok(serde_json::to_string(&json!([
+        event["tenant_id"],
+        event["source_system"],
+        event["source_instance"],
+        event["source_record_id"],
+        event["event_type"]
+    ]))?)
+}
+
 pub(super) fn hex_digest(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
@@ -368,14 +378,7 @@ async fn admit(
     }) {
         return Err(AppError::NotFound.into());
     }
-    let key = serde_json::to_string(&json!([
-        event["tenant_id"],
-        event["source_system"],
-        event["source_instance"],
-        event["source_record_id"],
-        event["event_type"]
-    ]))
-    .map_err(anyhow::Error::from)?;
+    let key = source_key(&event)?;
     let run = headers
         .get("x-soorin-acceptance-run")
         .map(|h| {

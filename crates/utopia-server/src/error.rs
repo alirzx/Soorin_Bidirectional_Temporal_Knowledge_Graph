@@ -7,6 +7,15 @@ use utopia_core::AppError;
 /// axum 响应包装（orphan rule：IntoResponse 不能直接实现在 core 类型上）。
 pub struct ApiErr(pub AppError);
 
+#[derive(Debug)]
+pub(crate) struct NormalizerFault(pub &'static str, pub uuid::Uuid);
+impl std::fmt::Display for NormalizerFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for NormalizerFault {}
+
 impl<E: Into<AppError>> From<E> for ApiErr {
     fn from(e: E) -> Self {
         ApiErr(e.into())
@@ -17,6 +26,13 @@ pub type ApiResult<T> = Result<T, ApiErr>;
 
 impl IntoResponse for ApiErr {
     fn into_response(self) -> Response {
+        if let AppError::Other(err) = &self.0 {
+            if let Some(fault) = err.downcast_ref::<NormalizerFault>() {
+                return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({
+                    "error":"soc_normalizer_unavailable", "code":fault.0, "correlation_id":fault.1
+                }))).into_response();
+            }
+        }
         // Legacy errors keep their response; localizable conflicts share the code envelope.
         let mut code: Option<&'static str> = None;
         let mut detail: Option<String> = None;

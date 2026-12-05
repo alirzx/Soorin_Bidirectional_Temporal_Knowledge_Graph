@@ -398,7 +398,7 @@ function GraphView({ kbId }: { kbId: string }) {
     canUpload: kb?.my_role !== "viewer",
   });
   const allTime = useQuery({
-    queryKey: ["graph", kb?.id, focusEntity, nodeBudget],
+    queryKey: ["graph", kb?.id, focusEntity, focusEntity ? null : nodeBudget],
     queryFn: ({ signal }) =>
       focusEntity
         ? api.graphNeighborhood(kb!.id, focusEntity, undefined, signal)
@@ -416,7 +416,7 @@ function GraphView({ kbId }: { kbId: string }) {
   // The unfiltered response keeps the scrubber range stable while the server
   // finds neighbors at the selected valid time.
   const snapshot = useQuery({
-    queryKey: ["graph", kb?.id, focusEntity, nodeBudget, "snapshot", snapshotAt],
+    queryKey: ["graph", kb?.id, focusEntity, focusEntity ? null : nodeBudget, "snapshot", snapshotAt],
     queryFn: ({ signal }) => focusEntity
       ? api.graphNeighborhood(kb!.id, focusEntity, snapshotAt, signal)
       : api.graphOverview(kb!.id, nodeBudget, snapshotAt, signal),
@@ -1668,7 +1668,7 @@ function GraphView({ kbId }: { kbId: string }) {
             <IconButton
               size="sm"
               label={S.graph.nodeBudgetLess}
-              disabled={nodeBudget <= NODE_BUDGETS[0]}
+              disabled={!!focusEntity || nodeBudget <= NODE_BUDGETS[0]}
               onClick={() =>
                 setNodeBudget(
                   (b) => NODE_BUDGETS[Math.max(0, NODE_BUDGETS.indexOf(b) - 1)],
@@ -1677,13 +1677,14 @@ function GraphView({ kbId }: { kbId: string }) {
             >
               −
             </IconButton>
-            {/* **画满了就别再给「多画」**：库里一共就这么多，再调高什么也不会变，
-                而一个点了没反应的按钮比没有这个按钮更糟 */}
+            <output className="px-2 u-num text-fine" aria-label={S.graph.nodeBudget}>
+              {focusEntity ? "—" : nodeBudget}
+            </output>
             <IconButton
               size="sm"
               label={S.graph.nodeBudgetMore}
               disabled={
-                !capped || nodeBudget >= NODE_BUDGETS[NODE_BUDGETS.length - 1]
+                !!focusEntity || nodeBudget >= NODE_BUDGETS[NODE_BUDGETS.length - 1]
               }
               onClick={() =>
                 setNodeBudget(

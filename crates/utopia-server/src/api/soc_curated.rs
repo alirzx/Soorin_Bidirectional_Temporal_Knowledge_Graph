@@ -62,48 +62,96 @@ async fn normalize(
                 std::path::PathBuf::from("/app")
             }
         });
-    let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        let mut child = tokio::process::Command::new("python3")
-            .args(["-S", "-m", "soorin.ops.http_adapter"])
-            .env("PYTHONPATH", python_root)
-            .env("PYTHONDONTWRITEBYTECODE", "1")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .spawn()?;
-        let mut stdin = child.stdin.take().unwrap();
-        // Envelope is parsed and merged only by Python, preserving duplicate checks.
-        let input = json!({"http_body":raw,"scope":scope});
-        stdin.write_all(&serde_json::to_vec(&input)?).await?;
-        drop(stdin);
-        let mut output = Vec::new();
-        child
-            .stdout
-            .take()
-            .unwrap()
-            .take((LIMIT + 1) as u64)
-            .read_to_end(&mut output)
-            .await?;
-        anyhow::ensure!(output.len() <= LIMIT, "soc_normalizer_output_limit");
-        let status = child.wait().await?;
-        if status.code() == Some(2) {
-            return Ok(Err(AppError::Validation(
-                "soc_normalization_failed; invalid profile, scope or record".into(),
-            )));
-        }
-        anyhow::ensure!(status.success(), "soc_normalizer_unavailable");
-        let value: Value = serde_json::from_slice(&output)?;
-        super::soc_ingestion::validate(&value["canonical_event"])?;
-        Ok::<_, anyhow::Error>(Ok(value))
-    })
-    .await
-    .map_err(|_| AppError::Conflict("soc_normalizer_timeout".into()))?;
-    let mut preview =
-        result.map_err(|_| AppError::Other(anyhow::anyhow!("soc_normalizer_unavailable")))??;
+    let input = serde_json::to_vec(&json!({"http_body":raw,"scope":scope}))
+        .map_err(|_| fault("normalizer_protocol_error"))?;
+    let mut command = tokio::process::Command::new("python3");
+    command
+        .args(["-S", "-m", "soorin.ops.http_adapter"])
+        .env("PYTHONPATH", python_root)
+        .env("PYTHONDONTWRITEBYTECODE", "1");
+    let mut preview = run_adapter(command, &input, std::time::Duration::from_secs(10)).await?;
     preview["knowledge_base_id"] = json!(source.kb_id);
     preview["source_id"] = json!(source_id);
     Ok(preview)
+}
+
+fn fault(category: &'static str) -> AppError {
+    let correlation = Uuid::new_v4();
+    tracing::error!(%correlation, category, "SOC adapter failed");
+    AppError::Other(super::super::error::NormalizerFault(category, correlation).into())
+}
+
+async fn run_adapter(
+    mut command: tokio::process::Command,
+    input: &[u8],
+    timeout: std::time::Duration,
+) -> Result<Value, AppError> {
+    let mut child = command
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| fault("process_spawn_failure"))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| fault("normalizer_protocol_error"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| fault("normalizer_protocol_error"))?;
+    tokio::time::timeout(timeout, async {
+        let write = async move { stdin.write_all(input).await };
+        let read = async move {
+            let mut output = Vec::new();
+            stdout
+                .take((LIMIT + 1) as u64)
+                .read_to_end(&mut output)
+                .await
+                .map_err(|_| fault("normalizer_protocol_error"))?;
+            if output.len() > LIMIT {
+                return Err(fault("normalizer_output_limit"));
+            }
+            Ok(output)
+        };
+        // Close stdin at end of write. Abort immediately on excessive output.
+        let (output, written) = tokio::try_join!(read, async { Ok(write.await) })?;
+        let status = child
+            .wait()
+            .await
+            .map_err(|_| fault("normalizer_exit_failure"))?;
+        match status.code() {
+            Some(0) => (),
+            Some(2) => {
+                return Err(AppError::invalid(
+                    "invalid_source_record",
+                    "Invalid source record",
+                ))
+            }
+            Some(3) => {
+                return Err(AppError::invalid(
+                    "unsupported_profile",
+                    "Unsupported source profile",
+                ))
+            }
+            Some(4) => return Err(fault("normalizer_import_failure")),
+            _ => return Err(fault("normalizer_exit_failure")),
+        }
+        written.map_err(|_| fault("normalizer_protocol_error"))?;
+        let value: Value =
+            serde_json::from_slice(&output).map_err(|_| fault("normalizer_invalid_json"))?;
+        if value["schema_version"] != "soorin.ingestion-preview.v1"
+            || value["persistent_writes"] != false
+        {
+            return Err(fault("normalizer_protocol_error"));
+        }
+        super::soc_ingestion::validate(&value["canonical_event"])
+            .map_err(|_| fault("canonical_event_validation_failure"))?;
+        Ok(value)
+    })
+    .await
+    .map_err(|_| AppError::Conflict("soc_normalizer_timeout".into()))?
 }
 
 pub async fn preview(
@@ -113,6 +161,25 @@ pub async fn preview(
     raw: Bytes,
 ) -> ApiResult<Json<Value>> {
     let mut result = normalize(&state, id, &headers, raw).await?;
+    if headers
+        .get("x-soorin-receipt-lookup")
+        .is_some_and(|h| h == "1")
+    {
+        let event = &result["canonical_event"];
+        let key = super::soc_ingestion::source_key(event)?;
+        let checksum = event["content_checksum"]
+            .as_str()
+            .ok_or_else(|| fault("normalizer_protocol_error"))?;
+        let rows: Vec<(Uuid, bool)> = sqlx::query_as(
+            "SELECT id, (checksum=$3 AND acceptance_run IS NULL) AS exact FROM soorin_ingestion_receipts
+             WHERE source_id=$1 AND source_key=$2 ORDER BY exact DESC LIMIT 1"
+        ).bind(id).bind(key).bind(checksum).fetch_all(&state.pool).await?;
+        result["receipt_lookup"] = match rows.first() {
+            None => json!({"state":"absent"}),
+            Some((receipt, true)) => json!({"state":"accepted","receipt_id":receipt}),
+            Some(_) => json!({"state":"conflict"}),
+        };
+    }
     result["supports_acceptance_run"] = json!(true);
     Ok(Json(result))
 }
@@ -128,4 +195,53 @@ pub async fn ingest(
     tracing::debug!(source_id=%id, duration_ms=started.elapsed().as_millis(), "soc.normalized");
     super::soc_ingestion::admit_curated(state, id, headers, normalized["canonical_event"].clone())
         .await
+}
+
+#[cfg(test)]
+mod adapter_process_tests {
+    use super::*;
+    #[tokio::test]
+    async fn python_preview_admits_fractional_confidence_and_unicode() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut command = tokio::process::Command::new("python3");
+        command
+            .args(["-S", "-m", "soorin.ops.http_adapter"])
+            .env("PYTHONPATH", root)
+            .env("PYTHONDONTWRITEBYTECODE", "1");
+        // Preserve the exact Python spelling all the way through stdin.
+        let public = r#"{"profile":"agentic-soc.triage-result.v1","record":{"decision_id":"00000000-0000-0000-0000-000000000001","alert_row_id":"00000000-0000-0000-0000-000000000002","investigation_run_id":"00000000-0000-0000-0000-000000000003","agent_id":"auto_triage:memory","decision_source":"memory","confidence":0.36995516654807925,"confidence_semantics":"soc_reported_score_0_1","verdict":"needs_review","decided_at":"2026-01-01T00:00:00Z"}}"#;
+        let transport = json!({"http_body":public,"scope":{"tenant_id":"synthetic","source_system":"splunk","source_instance":"synthétique"}});
+        let preview = run_adapter(
+            command,
+            &serde_json::to_vec(&transport).unwrap(),
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(preview["persistent_writes"], false);
+    }
+
+    #[tokio::test]
+    async fn failures_are_bounded_and_do_not_echo_records() {
+        for (program, expected) in [
+            ("import sys; sys.exit(1)", "normalizer_exit_failure"),
+            ("import sys; sys.exit(4)", "normalizer_import_failure"),
+            ("print('synthetic-private')", "normalizer_invalid_json"),
+            ("print('{}')", "normalizer_protocol_error"),
+            ("print('x' * 1100000)", "normalizer_output_limit"),
+        ] {
+            let mut command = tokio::process::Command::new("python3");
+            command.args(["-S", "-c", program]);
+            let error = run_adapter(command, b"{}", std::time::Duration::from_secs(3))
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains(expected));
+        }
+        let mut command = tokio::process::Command::new("python3");
+        command.args(["-S", "-c", "import time; time.sleep(2)"]);
+        assert!(matches!(
+            run_adapter(command, b"{}", std::time::Duration::from_millis(30)).await,
+            Err(AppError::Conflict(_))
+        ));
+    }
 }

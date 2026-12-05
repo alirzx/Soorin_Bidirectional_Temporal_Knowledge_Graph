@@ -357,3 +357,9 @@ Preserve `SOORIN_SOC_INTEGRATION=on` for the existing authorized integration; on
 service, confirm `http://soorin-tkg:1516`, Reader, Ingest and Receipt Status scope
 and a synthetic delivery. PostgreSQL and the model services stay on their
 private networks. DLP continues using its separate HTTPS path.
+
+### Curated SOC adapter qualification
+
+The application image runs `python3 -S -m soorin.ops.normalizer_smoke` after switching to UID 65532. Repeat this command inside the selected application image before enabling deliveries. It exercises three synthetic profiles through stdin and stdout without a database or model. The authenticated Preview adds the native validation of identity, schema and checksum. Qualify that separately before Ingest or recovery.
+
+Invalid records and unsupported profiles return 422. Busy and timeout retain their 409 markers. Subprocess and canonical validation failures return 503 with a stable diagnostic code and correlation UUID. Operator logs contain category and correlation only. A historical generic HTTP 500 does not establish which stage failed. No production exception or receipt count was reverified in the source audit.

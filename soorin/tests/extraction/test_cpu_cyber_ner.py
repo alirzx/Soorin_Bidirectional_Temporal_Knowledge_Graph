@@ -19,13 +19,13 @@ class CpuCyberNerTests(unittest.TestCase):
         def fake(text, **kwargs):
             captured.append((text, kwargs))
             return [
-                {"entity_group": "MALWARE", "word": "ExampleThreat", "score": 0.91},
+                {"entity_group": "MALWARE", "word": "examplethreat", "start": 2, "end": 15, "score": 0.91},
                 {"entity_group": "SYSTEM", "word": "testhost", "score": 0.86},
                 {"entity_group": "ORGANIZATION", "word": "Example Co", "score": 0.95},
                 {"entity_group": "O", "word": "ignored", "score": 0.99},
             ]
         m = CpuCyberNer(classifier=fake)
-        result = m.extract("A synthetic security report")
+        result = m.extract("A ExampleThreat report")
         self.assertEqual([(x.entity_type, x.value) for x in result],
                          [("Indicator", "ExampleThreat")])
         self.assertEqual(result[0].source_label, "MALWARE")
@@ -35,7 +35,7 @@ class CpuCyberNerTests(unittest.TestCase):
     def test_real_scalar_scores_are_supported_without_pipeline_keyword_arguments(self):
         from fractions import Fraction
         def classifier(text):
-            return [{"entity_group":"MALWARE","word":"SyntheticThreat","score":Fraction(9,10)}]
+            return [{"entity_group":"MALWARE","word":"synthetic","start":0,"end":9,"score":Fraction(9,10)}]
         self.assertEqual(CpuCyberNer(classifier=classifier).extract("synthetic")[0].score, 0.9)
 
     def test_input_limit_and_bad_configuration(self):
@@ -49,10 +49,10 @@ class CpuCyberNerTests(unittest.TestCase):
 
     def test_duplicate_keeps_highest_score_and_malformed_output_fails_closed(self):
         rows = [
-            {"entity_group": "INDICATOR", "word": "evil.example", "score": 0.81},
-            {"entity_group": "B-INDICATOR", "word": "EVIL.EXAMPLE", "score": 0.97},
+            {"entity_group": "INDICATOR", "word": "evil.example", "start": 0, "end": 12, "score": 0.81},
+            {"entity_group": "B-INDICATOR", "word": "EVIL.EXAMPLE", "start": 13, "end": 25, "score": 0.97},
         ]
-        result = CpuCyberNer(classifier=lambda text, **kwargs: rows).extract("synthetic")
+        result = CpuCyberNer(classifier=lambda text, **kwargs: rows).extract("evil.example EVIL.EXAMPLE")
         self.assertEqual(len(result), 1)
         self.assertEqual(result[0].score, 0.97)
         with self.assertRaisesRegex(ValueError, "invalid result"):
@@ -63,6 +63,19 @@ class CpuCyberNerTests(unittest.TestCase):
             CpuCyberNer(classifier=lambda text, **kwargs: [
                 {"entity_group": "INDICATOR", "word": "x", "score": True},
             ]).extract("synthetic")
+
+    def test_offsets_join_wordpieces_and_hyphens(self):
+        text = "Emotet CVE-2021-4422"
+        rows = [{"entity": label, "word": word, "start": a, "end": b, "score": .92}
+                for label, word, a, b in [
+                    ("B-MALWARE", "em", 0, 2), ("I-MALWARE", "##ote", 2, 5), ("I-MALWARE", "##t", 5, 6),
+                    ("VULNERABILITY", "cv", 7, 9), ("VULNERABILITY", "##e", 9, 10),
+                    ("VULNERABILITY", "2021", 11, 15), ("VULNERABILITY", "44", 16, 18),
+                    ("VULNERABILITY", "##22", 18, 20)]]
+        model = CpuCyberNer(classifier=lambda _: rows)
+        self.assertEqual([x.value for x in model.extract(text)], ["CVE-2021-4422", "Emotet"])
+        rows[1]["start"] = 1
+        self.assertEqual(model.extract(text), [])
 
     def test_unsupported_script_does_not_initialize_model(self):
         called = []

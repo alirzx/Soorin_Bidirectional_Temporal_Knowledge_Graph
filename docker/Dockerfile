@@ -102,5 +102,6 @@ LABEL org.opencontainers.image.title="Soorin Bitemporal Knowledge Graph"
 ENV UTOPIA_WEB_DIST=/app/web-dist UTOPIA_DATA_DIR=/app/data \
     UTOPIA_SOC_PYTHON_ROOT=/app PYTHONDONTWRITEBYTECODE=1
 USER 65532:65532
+RUN python3 -S -m soorin.ops.normalizer_smoke
 EXPOSE 1516
 CMD ["utopia-server"]

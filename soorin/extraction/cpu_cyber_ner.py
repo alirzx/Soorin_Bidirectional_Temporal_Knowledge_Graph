@@ -66,7 +66,7 @@ class CpuCyberNer:
             )
             self.classifier = pipeline(
                 "token-classification", model=model, tokenizer=tokenizer,
-                aggregation_strategy="simple", device=-1,
+                aggregation_strategy="none", device=-1,
             )
         return self.classifier
 
@@ -80,32 +80,51 @@ class CpuCyberNer:
         classifier = self._load()
         # TokenClassificationPipeline handles model-length truncation internally;
         # transformers 4.51 does not accept a public `truncation` call argument.
-        rows = classifier(text[:self.max_chars])
+        sample = text[:self.max_chars]
+        rows = classifier(sample)
         if not isinstance(rows, list):
             raise ValueError("NER provider returned invalid result")
         proposals: dict[tuple[str, str, str], NerProposal] = {}
+        spans = []
+        last_end = 0
         for index, row in enumerate(rows):
             if not isinstance(row, dict):
                 raise ValueError(f"NER provider row {index} is not an object")
-            label = str(row.get("entity_group", row.get("entity", ""))).upper()
-            if label.startswith(("B-", "I-")):
-                label = label[2:]
-            kind = LABEL_MAP.get(label)
-            value = row.get("word")
+            tag = str(row.get("entity_group", row.get("entity", ""))).upper()
+            label = tag.removeprefix("B-").removeprefix("I-")
             score = row.get("score", 0.0)
-            if kind is None or not isinstance(value, str) or not value.strip():
-                continue
-            if isinstance(score, bool) or not isinstance(score, Real):
+            if isinstance(score, bool) or not isinstance(score, Real) or not 0 <= score <= 1:
                 raise ValueError(f"NER provider row {index} has an invalid score")
-            score = float(score)
-            if not 0.0 <= score <= 1.0:
-                raise ValueError(f"NER provider row {index} has an invalid score")
-            if score < self.min_score:
+            start, end = row.get("start"), row.get("end")
+            if type(start) is not int or type(end) is not int or not 0 <= start < end <= len(sample):
                 continue
-            proposal = NerProposal(
-                kind, value.strip(), score, f"{self.model}@{self.model_revision}",
-                source_label=label, review_required=True,
-            )
+            if start < last_end:
+                # A non-monotone tokenizer response cannot establish independent spans.
+                return []
+            last_end = end
+            if label not in LABEL_MAP or score < self.min_score:
+                continue
+            if spans:
+                left, right, prior, confidence = spans[-1]
+                gap = sample[right:start]
+                if prior == label and not tag.startswith("B-") and (
+                    start == right or gap == "-" or (tag.startswith("I-") and gap == " ")
+                ):
+                    spans[-1] = (left, end, label, min(confidence, float(score)))
+                    continue
+            spans.append((start, end, label, float(score)))
+        for start, end, label, score in spans:
+            # Drop partial words, including fragments at the input truncation boundary.
+            if (start and text[start - 1].isalnum() and text[start].isalnum()) or (
+                end < len(text) and text[end - 1].isalnum() and text[end].isalnum()
+            ):
+                continue
+            value = sample[start:end].strip()
+            if not any(char.isalnum() for char in value):
+                continue
+            kind = LABEL_MAP[label]
+            proposal = NerProposal(kind, value, score, f"{self.model}@{self.model_revision}",
+                                   source_label=label, review_required=True)
             key = kind, proposal.value.casefold(), label
             if key not in proposals or score > proposals[key].score:
                 proposals[key] = proposal
