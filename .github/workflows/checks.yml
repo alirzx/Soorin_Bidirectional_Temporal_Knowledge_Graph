@@ -6,7 +6,7 @@ on:
     # 而此前没有任何一次 CI 在 dev 上跑过，于是 PR 之间互相看不见对方存的东西，
     # 每次都从零编 300 多个依赖——今天 12 次 backend 运行，恢复缓存全是 No cache found。
     # 顺带把「合并后的 dev 从没被 CI 跑过」这个口子堵上（见下面 migrations job 的注释）
-    branches: [main, dev, feature/soc-knowledge-foundation-v1, feat/soc-derived-knowledge-v1, feat/unified-tkg-access-v1, fix/tkg-release-polish-v1]
+    branches: [main, dev, feature/soc-knowledge-foundation-v1, feat/soc-derived-knowledge-v1, feat/unified-tkg-access-v1, fix/tkg-release-polish-v1, fix/server55-tkg-runtime-regressions]
   pull_request:
 
 # **显式只读。** 没有这一块时它继承仓库级默认，而那个默认要为
@@ -59,6 +59,8 @@ jobs:
         run: python -m unittest soorin.tests.contracts.test_source_deployment -v
       - name: Verify guarded acceptance harness using mocks
         run: python -m unittest soorin.e2e.test_reliability_5k_http soorin.e2e.test_soc_production_reliability -v
+      - name: Production-compatible isolated normalizer smoke
+        run: PYTHONPATH="$PWD" PYTHONDONTWRITEBYTECODE=1 python3 -S -m soorin.ops.normalizer_smoke
       - name: Compile Python sources
         run: python -m compileall -q soorin
       - name: Python foundation and synthetic fixtures

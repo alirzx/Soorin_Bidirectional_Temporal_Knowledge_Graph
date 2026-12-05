@@ -11,7 +11,7 @@ def main():
     cases = [
         ("agentic-soc.splunk-curated.v1", {"alert_row_id": key, "event_time": when, "host": "synthetic.example"}, "security_alert"),
         ("agentic-soc.triage-result.v1", {"decision_id": key, "alert_row_id": key, "investigation_run_id": key,
-         "agent_id": "auto_triage:memory", "verdict": "needs_review", "confidence": 0,
+         "agent_id": "auto_triage:memory", "verdict": "needs_review", "confidence": 0.36995516654807925,
          "confidence_semantics": "soc_reported_score_0_1", "decided_at": when, "decision_source": "memory"}, "triage_decision"),
         ("agentic-soc.case-record.v1", {"case_id": key, "revision_id": key, "observed_at": when, "created_at": when,
          "part": 0, "part_count": 1, "alert_count": 1, "binding_alert_count": 1, "member_alert_ids": [key]}, "soc_case"),
