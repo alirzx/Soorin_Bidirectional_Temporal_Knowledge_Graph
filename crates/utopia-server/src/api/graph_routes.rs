@@ -6,6 +6,7 @@ use utopia_core::models::Role;
 use utopia_core::AppError;
 use uuid::Uuid;
 
+use super::documents_routes::DocumentReader;
 use crate::auth::AuthUser;
 use crate::error::ApiResult;
 use crate::state::AppState;
@@ -17,6 +18,20 @@ pub(super) async fn require_kb(
     min: Role,
 ) -> Result<utopia_core::models::KnowledgeBase, AppError> {
     utopia_store::access::require_kb(&state.pool, user, kb_id, min).await
+}
+
+/// Graph reads accept native sessions and explicitly scoped read PATs.
+pub(super) async fn require_graph_reader(
+    state: &AppState,
+    reader: &super::documents_routes::DocumentReader,
+    kb_id: Uuid,
+) -> ApiResult<utopia_core::models::KnowledgeBase> {
+    if let Some(pat) = &reader.pat {
+        if pat.scope != "read" || !pat.kb_ids.as_ref().is_some_and(|ids| ids.contains(&kb_id)) {
+            return Err(AppError::NotFound.into());
+        }
+    }
+    Ok(require_kb(state, &reader.user, kb_id, Role::Viewer).await?)
 }
 
 /// 时刻参数（YYYY-MM-DD 或 RFC3339）——服务端时间旅行。
@@ -66,11 +81,11 @@ pub struct OverviewQuery {
 
 pub async fn overview(
     State(state): State<AppState>,
-    AuthUser(user): AuthUser,
+    reader: DocumentReader,
     Path(kb_id): Path<Uuid>,
     Query(q): Query<OverviewQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    require_kb(&state, &user, kb_id, Role::Viewer).await?;
+    require_graph_reader(&state, &reader, kb_id).await?;
     let at = parse_instant("at", q.at.as_deref())?;
     let as_of = parse_instant("as_of", q.as_of.as_deref())?;
     // 画多少个是渲染的事，库里有多少是知识库的事——两个数都回，界面才说得出
@@ -100,11 +115,11 @@ pub struct NeighborhoodQuery {
 
 pub async fn neighborhood(
     State(state): State<AppState>,
-    AuthUser(user): AuthUser,
+    reader: DocumentReader,
     Path(kb_id): Path<Uuid>,
     Query(q): Query<NeighborhoodQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    require_kb(&state, &user, kb_id, Role::Viewer).await?;
+    require_graph_reader(&state, &reader, kb_id).await?;
     let at = parse_instant("at", q.at.as_deref())?;
     let as_of = parse_instant("as_of", q.as_of.as_deref())?;
     let (nodes, edges) = utopia_store::graph::neighborhood(
@@ -134,11 +149,11 @@ pub struct EntitySearchQuery {
 
 pub async fn search_entities(
     State(state): State<AppState>,
-    AuthUser(user): AuthUser,
+    reader: DocumentReader,
     Path(kb_id): Path<Uuid>,
     Query(query): Query<EntitySearchQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    require_kb(&state, &user, kb_id, Role::Viewer).await?;
+    require_graph_reader(&state, &reader, kb_id).await?;
     // 先校验时刻：一个写错的 `as_of` 配空查询也该回 400，而不是看起来成功
     let as_of = parse_instant("as_of", query.as_of.as_deref())?;
     if query.q.trim().is_empty() {
@@ -167,11 +182,11 @@ pub struct EntityDetailQuery {
 
 pub async fn entity_detail(
     State(state): State<AppState>,
-    AuthUser(user): AuthUser,
+    reader: DocumentReader,
     Path((kb_id, entity_id)): Path<(Uuid, Uuid)>,
     Query(q): Query<EntityDetailQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    require_kb(&state, &user, kb_id, Role::Viewer).await?;
+    require_graph_reader(&state, &reader, kb_id).await?;
     let as_of = parse_instant("as_of", q.as_of.as_deref())?;
     // 世界轴不过滤（at = None）：面板要的是整条时间线，「此刻成立」那一档由前端
     // 按 holds_from / holds_to 分出来（0022）
@@ -450,11 +465,11 @@ pub async fn update_fact_time(
 
 pub async fn fact_evidence(
     State(state): State<AppState>,
-    AuthUser(user): AuthUser,
+    reader: DocumentReader,
     Path((kb_id, fact_id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    require_kb(&state, &user, kb_id, Role::Viewer).await?;
-    let evidence = utopia_store::graph::fact_evidence(&state.pool, fact_id).await?;
+    require_graph_reader(&state, &reader, kb_id).await?;
+    let evidence = utopia_store::graph::fact_evidence_in_kb(&state.pool, kb_id, fact_id).await?;
     Ok(Json(json!({ "evidence": evidence })))
 }
 
@@ -462,10 +477,10 @@ pub async fn fact_evidence(
 /// 派生已失效或不存在时 `proof` 为 null——不是错误，界面据此退回文本前提
 pub async fn derived_proof(
     State(state): State<AppState>,
-    AuthUser(user): AuthUser,
+    reader: DocumentReader,
     Path((kb_id, derived_id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    require_kb(&state, &user, kb_id, Role::Viewer).await?;
+    require_graph_reader(&state, &reader, kb_id).await?;
     let proof = utopia_store::reasoning::proof(&state.pool, kb_id, derived_id).await?;
     Ok(Json(json!({ "proof": proof })))
 }
@@ -474,10 +489,10 @@ pub async fn derived_proof(
 /// `path` 里，展开方式与落了地的一样。违规不存在时 `steps` 为 null
 pub async fn blocked_proof(
     State(state): State<AppState>,
-    AuthUser(user): AuthUser,
+    reader: DocumentReader,
     Path((kb_id, violation_id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    require_kb(&state, &user, kb_id, Role::Viewer).await?;
+    require_graph_reader(&state, &reader, kb_id).await?;
     let steps = utopia_store::reasoning::blocked_proof(&state.pool, kb_id, violation_id).await?;
     Ok(Json(json!({ "steps": steps })))
 }
@@ -558,11 +573,11 @@ fn default_history_per() -> i64 {
 /// 与 entity_detail（有效时间轴，只看现行）互补。
 pub async fn entity_history(
     State(state): State<AppState>,
-    AuthUser(user): AuthUser,
+    reader: DocumentReader,
     Path((kb_id, entity_id)): Path<(Uuid, Uuid)>,
     Query(q): Query<HistoryQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    require_kb(&state, &user, kb_id, Role::Viewer).await?;
+    require_graph_reader(&state, &reader, kb_id).await?;
     let per = q.per.clamp(1, 200);
     let page = q.page.max(0);
     let (events, total) =

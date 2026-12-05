@@ -166,11 +166,15 @@ async fn kb_with_role(
 /// 不必让用户点到底才吃 403。
 pub async fn get_one(
     State(state): State<AppState>,
-    AuthUser(user): AuthUser,
+    reader: super::documents_routes::DocumentReader,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let kb = kb_with_role(&state, &user, id, Role::Viewer).await?;
-    let role = utopia_store::access::kb_role(&state.pool, &user, &kb).await?;
+    let kb = super::graph_routes::require_graph_reader(&state, &reader, id).await?;
+    let role = if reader.pat.is_some() {
+        Some(Role::Viewer)
+    } else {
+        utopia_store::access::kb_role(&state.pool, &reader.user, &kb).await?
+    };
     let mut body = serde_json::to_value(&kb).map_err(|e| AppError::Other(e.into()))?;
     body["my_role"] = json!(role.map(|r| r.as_str()));
     Ok(Json(body))

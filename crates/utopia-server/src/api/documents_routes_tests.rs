@@ -781,3 +781,145 @@ async fn fallback_restore_and_other_ingest_dates_do_not_change() -> anyhow::Resu
     }
     f.cleanup().await
 }
+
+#[tokio::test]
+async fn graph_reads_enforce_token_scope_and_evidence_ownership() -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let run = async {
+        let doc = f.create_retained(f.kb, b"synthetic graph evidence").await?;
+        let (entity, target, fact, chunk) = (
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+        );
+        sqlx::raw_sql(&format!(
+            "INSERT INTO entities(id,kb_id,canonical_name)
+                VALUES ('{entity}','{kb}','Graph subject'), ('{target}','{kb}','Graph object');
+             INSERT INTO facts(id,kb_id,subject_id,object_id,layer,phrase,confidence)
+                VALUES ('{fact}','{kb}','{entity}','{target}','open','mentions',1);
+             INSERT INTO chunks(id,kb_id,document_id,seq,text)
+                VALUES ('{chunk}','{kb}','{doc}',0,'synthetic graph evidence');",
+            kb = f.kb,
+            doc = doc.id,
+        ))
+        .execute(&f.pool)
+        .await?;
+        utopia_store::graph::add_evidence(
+            &f.pool,
+            fact,
+            chunk,
+            Some("synthetic graph evidence"),
+            None,
+        )
+        .await?;
+
+        let (issued, reader) =
+            utopia_store::tokens::issue(&f.pool, f.user, "graph QA", "read", Some(&[f.kb]), None)
+                .await?;
+        let (_, other_reader) = utopia_store::tokens::issue(
+            &f.pool,
+            f.user,
+            "other QA",
+            "read",
+            Some(&[f.other_kb]),
+            None,
+        )
+        .await?;
+        let (_, unrestricted) =
+            utopia_store::tokens::issue(&f.pool, f.user, "unrestricted QA", "read", None, None)
+                .await?;
+        let (_, receipts) = utopia_store::tokens::issue(
+            &f.pool,
+            f.user,
+            "receipt QA",
+            "receipt_status",
+            Some(&[f.kb]),
+            None,
+        )
+        .await?;
+        let primary = format!("/api/v1/kbs/{}", f.kb);
+        let other = format!("/api/v1/kbs/{}", f.other_kb);
+
+        for suffix in [
+            "".to_owned(),
+            "/ontology".to_owned(),
+            "/graph/overview".to_owned(),
+            format!("/graph/neighborhood?entity={entity}"),
+            "/entities?q=Graph".to_owned(),
+            format!("/entities/{entity}"),
+            format!("/entities/{entity}/history"),
+            format!("/facts/{fact}/evidence"),
+        ] {
+            let path = format!("{primary}{suffix}");
+            let (native_status, native) = f.get_json(&path, Some(&f.token)).await?;
+            let (status, scoped) = f.get_json(&path, Some(&reader)).await?;
+            assert_eq!(native_status, StatusCode::OK, "{suffix}: {native}");
+            assert_eq!(status, StatusCode::OK, "{suffix}: {scoped}");
+            if suffix.is_empty() {
+                assert_eq!(scoped["id"], f.kb.to_string());
+                assert_eq!(scoped["my_role"], "viewer");
+            } else {
+                assert_eq!(scoped, native, "{suffix}");
+            }
+        }
+        let visible = f
+            .get_json(&format!("{primary}/facts/{fact}/evidence"), Some(&reader))
+            .await?;
+        assert_eq!(
+            visible.1["evidence"][0]["quote"],
+            "synthetic graph evidence"
+        );
+        let empty = f
+            .get_json(
+                &format!("{other}/facts/{fact}/evidence"),
+                Some(&other_reader),
+            )
+            .await?;
+        assert_eq!(empty, (StatusCode::OK, json!({"evidence": []})));
+
+        let overview = format!("{primary}/graph/overview");
+        for token in [&other_reader, &unrestricted, &receipts] {
+            assert_eq!(
+                f.get_raw(&overview, Some(token)).await?.0,
+                StatusCode::NOT_FOUND
+            );
+        }
+        let write = f
+            .app
+            .clone()
+            .oneshot(
+                Request::patch(format!("{primary}/entities/{entity}"))
+                    .header("Authorization", format!("Bearer {reader}"))
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(r#"{"canonical_name":"rejected write"}"#))?,
+            )
+            .await?;
+        assert_eq!(write.status(), StatusCode::UNAUTHORIZED);
+
+        utopia_store::tokens::revoke(&f.pool, f.user, issued.id).await?;
+        assert_eq!(
+            f.get_raw(&overview, Some(&reader)).await?.0,
+            StatusCode::UNAUTHORIZED
+        );
+        let (_, expired) = utopia_store::tokens::issue(
+            &f.pool,
+            f.user,
+            "expired QA",
+            "read",
+            Some(&[f.kb]),
+            Some(Utc::now() - chrono::Duration::minutes(1)),
+        )
+        .await?;
+        assert_eq!(
+            f.get_raw(&overview, Some(&expired)).await?.0,
+            StatusCode::UNAUTHORIZED
+        );
+        anyhow::Ok(())
+    }
+    .await;
+    f.cleanup().await?;
+    run
+}

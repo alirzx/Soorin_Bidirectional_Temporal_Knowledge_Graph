@@ -24,10 +24,10 @@ async fn require_kb(
 
 pub async fn get(
     State(state): State<AppState>,
-    AuthUser(user): AuthUser,
+    reader: super::documents_routes::DocumentReader,
     Path(kb_id): Path<Uuid>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    require_kb(&state, &user, kb_id, Role::Viewer).await?;
+    super::graph_routes::require_graph_reader(&state, &reader, kb_id).await?;
     let (entity_types, relation_types) = tokio::try_join!(
         utopia_store::ontology::entity_type_views(&state.pool, kb_id),
         utopia_store::ontology::relation_type_views(&state.pool, kb_id),

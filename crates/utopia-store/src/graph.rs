@@ -2257,11 +2257,29 @@ pub async fn fact_evidence_at(
     fact_evidence_bounded(pool, fact_id, as_of, None).await
 }
 
+pub async fn fact_evidence_in_kb(
+    pool: &PgPool,
+    kb_id: Uuid,
+    fact_id: Uuid,
+) -> AppResult<Vec<EvidenceView>> {
+    read_fact_evidence(pool, fact_id, None, None, Some(kb_id)).await
+}
+
 pub async fn fact_evidence_bounded(
     pool: &PgPool,
     fact_id: Uuid,
     as_of: Option<chrono::DateTime<chrono::Utc>>,
     limit: Option<i64>,
+) -> AppResult<Vec<EvidenceView>> {
+    read_fact_evidence(pool, fact_id, as_of, limit, None).await
+}
+
+async fn read_fact_evidence(
+    pool: &PgPool,
+    fact_id: Uuid,
+    as_of: Option<chrono::DateTime<chrono::Utc>>,
+    limit: Option<i64>,
+    kb_id: Option<Uuid>,
 ) -> AppResult<Vec<EvidenceView>> {
     let rows: Vec<EvidenceView> = sqlx::query_as(
         "SELECT fe.quote, fe.proposed_predicate, fe.chunk_id, c.document_id, d.filename, c.seq,
@@ -2272,14 +2290,17 @@ pub async fn fact_evidence_bounded(
                 d.deleted_at IS NOT NULL AS document_deleted,
                 c.origin, c.origin_model, c.anchor
          FROM fact_evidence fe
-         JOIN chunks c ON c.id = fe.chunk_id
-         JOIN documents d ON d.id = c.document_id
+         JOIN facts f ON f.id = fe.fact_id
+         JOIN chunks c ON c.id = fe.chunk_id AND c.kb_id = f.kb_id
+         JOIN documents d ON d.id = c.document_id AND d.kb_id = f.kb_id
          WHERE fe.fact_id = $1 AND ($2::timestamptz IS NULL OR fe.recorded_at <= $2)
+           AND ($4::uuid IS NULL OR f.kb_id = $4)
          ORDER BY c.document_id,c.doc_version,c.seq,c.id LIMIT $3",
     )
     .bind(fact_id)
     .bind(as_of)
     .bind(limit)
+    .bind(kb_id)
     .fetch_all(pool)
     .await?;
     Ok(rows)
