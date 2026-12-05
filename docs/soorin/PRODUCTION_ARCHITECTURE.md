@@ -1,5 +1,7 @@
 # Production architecture
 
+[Unified TKG Access V1](UNIFIED_TKG_ACCESS_V1.md) documents scoped graph readers and the SOC Gateway.
+
 The [graph quality release runbook](SERVER55_GRAPH_QUALITY_RELEASE_RUNBOOK.md) records the app, database, model and bridge boundaries for the future upgrade.
 
 Soorin is an independent Rust API, React UI, PostgreSQL/pgvector database and

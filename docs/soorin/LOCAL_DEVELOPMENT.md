@@ -1,5 +1,7 @@
 # Local development
 
+[Unified TKG Access V1](UNIFIED_TKG_ACCESS_V1.md) documents scoped graph readers and the SOC Gateway.
+
 > Canonical local source builds use [Source deployment](SOURCE_DEPLOYMENT.md). The older Makefile/QA examples below are compatibility procedures for explicitly disposable labs only, not current Server 55 operations.
 
 For local and Server 55 source builds, use the [isolated source deployment procedure](SOURCE_DEPLOYMENT.md).

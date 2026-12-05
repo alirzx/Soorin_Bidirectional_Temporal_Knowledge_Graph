@@ -1,5 +1,7 @@
 # Soorin TKG | Product & Engineering Documentation
 
+[Unified TKG Access V1](UNIFIED_TKG_ACCESS_V1.md) documents scoped graph readers and the SOC Gateway.
+
 **Soorin Temporal Knowledge Graph** is a standalone, evidence-first, bitemporal knowledge service for security operations. Its API and deployment contracts are implemented; a synthetic Server 55 image/model/ingestion/retrieval E2E has passed, while live agents and production acceptance remain pending. This documentation distinguishes *product capabilities*, *source-level validation*, *runtime acceptance* and *production approval*.
 
 [Product overview](../../README.md) · [Canonical deployment](SOURCE_DEPLOYMENT.md) · [Derived knowledge](SOC_DERIVED_RECORDS_V1.md)

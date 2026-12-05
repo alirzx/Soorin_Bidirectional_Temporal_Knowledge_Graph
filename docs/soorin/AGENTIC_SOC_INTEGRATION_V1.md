@@ -1,5 +1,7 @@
 # Agentic_SOC integration v1
 
+[Unified TKG Access V1](UNIFIED_TKG_ACCESS_V1.md) documents scoped graph readers and the SOC Gateway.
+
 See the [bounded Agentic SOC producer follow-up](AGENTIC_SOC_TKG_PRODUCER_FOLLOW_UP.md) for missing original observation roles.
 
 

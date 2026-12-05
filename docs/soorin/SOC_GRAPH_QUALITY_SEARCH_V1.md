@@ -1,5 +1,7 @@
 # Soorin TKG graph quality recovery
 
+[Unified TKG Access V1](UNIFIED_TKG_ACCESS_V1.md) documents scoped graph readers and the SOC Gateway.
+
 The release closure reproduced the three historical graph citation and MCP label regressions on PostgreSQL at `1666e3b`. Correction `a4ac861` restores safe ordinary names for existing canonical-only entities at the requested knowledge time. Once name history exists, historical reads use the recorded facts and their merge ownership. An internal SOC key still needs a trusted label. The three original tests and all ten database naming tests passed locally after the correction. See [native setup](LOCAL_DEVELOPMENT.md) and [preserve-mode deployment](SERVER55_GRAPH_QUALITY_RELEASE_RUNBOOK.md). Earlier qualification dispositions below refer to their original checkpoints.
 
 

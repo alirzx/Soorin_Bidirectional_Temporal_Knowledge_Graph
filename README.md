@@ -253,3 +253,5 @@ Start with [Local Development](docs/soorin/LOCAL_DEVELOPMENT.md) for an engineer
 ## License and acknowledgments
 
 Licensed under [Apache-2.0](LICENSE). Soorin TKG builds on the [Utopia](README.upstream.md) project; the original notices and upstream documentation are preserved.
+
+[Unified TKG Access V1](docs/soorin/UNIFIED_TKG_ACCESS_V1.md) documents scoped graph readers and the SOC Gateway.
