@@ -35,5 +35,8 @@ ENV HF_HOME=/models HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
     SOORIN_HF_RETRIES=3 SOORIN_MODEL_THREADS=2
 ARG SOORIN_BUILD_REVISION=unknown
 LABEL org.opencontainers.image.revision=$SOORIN_BUILD_REVISION
+# COPY preserves checkout modes; keep packaged code root-owned and readable
+# by the unprivileged runtime, even when the checkout uses a restrictive umask.
+RUN chmod -R a+rX,go-w /app/soorin
 USER 65532:65532
 ENTRYPOINT ["python", "-m", "soorin.services.cpu_models"]

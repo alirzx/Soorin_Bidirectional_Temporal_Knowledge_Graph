@@ -101,6 +101,9 @@ LABEL org.opencontainers.image.revision=$SOORIN_BUILD_REVISION
 LABEL org.opencontainers.image.title="Soorin Bitemporal Knowledge Graph"
 ENV UTOPIA_WEB_DIST=/app/web-dist UTOPIA_DATA_DIR=/app/data \
     UTOPIA_SOC_PYTHON_ROOT=/app PYTHONDONTWRITEBYTECODE=1
+# COPY preserves checkout modes; keep packaged code root-owned and readable
+# by the unprivileged runtime, even when the checkout uses a restrictive umask.
+RUN chmod -R a+rX,go-w /app/soorin
 USER 65532:65532
 RUN python3 -S -m soorin.ops.normalizer_smoke
 EXPOSE 1516
