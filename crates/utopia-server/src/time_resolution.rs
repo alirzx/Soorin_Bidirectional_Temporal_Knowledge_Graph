@@ -744,6 +744,19 @@ pub async fn resolve_document(state: &AppState, document_id: Uuid) -> anyhow::Re
         "时间提及解析完成"
     );
     if dated > 0 {
+        if pushed
+            && doc
+                .external_key
+                .as_deref()
+                .is_some_and(|key| key.starts_with("statements:soorin-soc-v"))
+        {
+            utopia_store::jobs::enqueue_unless_queued(
+                pool,
+                utopia_store::phrase_bindings::MATERIALIZE_KIND,
+                serde_json::json!({ "kb_id": doc.kb_id }),
+            )
+            .await?;
+        }
         state.emit_graph(doc.kb_id);
     }
     Ok(())

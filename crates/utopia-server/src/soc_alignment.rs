@@ -278,6 +278,36 @@ mod tests {
         utopia_store::materialize::materialize(&pool, kb).await?;
         let count:i64=sqlx::query_scalar("SELECT count(*) FROM facts WHERE kb_id=$1 AND predicate_id=$2 AND layer='typed' AND invalidated_at IS NULL").bind(kb).bind(relation).fetch_one(&pool).await?;
         assert_eq!(count, 1);
+        // A known absolute time may resolve after the first projection.
+        sqlx::query(
+            "UPDATE documents SET external_key='statements:soorin-soc-v1:synthetic' WHERE id=$1",
+        )
+        .bind(doc.id)
+        .execute(&pool)
+        .await?;
+        let moment = "2026-11-30T10:00:00Z".parse()?;
+        let (_, before) =
+            utopia_store::graph::neighborhood(&pool, kb, alert, 1, Some(moment), None).await?;
+        assert!(
+            before.is_empty(),
+            "the first projection has no known event time"
+        );
+        utopia_store::graph::set_open_validity(
+            &pool,
+            fact,
+            Some(moment),
+            Some("second"),
+            Some(moment),
+            Some("second"),
+            Some("A"),
+        )
+        .await?;
+        utopia_store::materialize::materialize(&pool, kb).await?;
+        let (_, dated) =
+            utopia_store::graph::neighborhood(&pool, kb, alert, 1, Some(moment), None).await?;
+        assert_eq!(dated.len(), 1);
+        assert_eq!(dated[0].predicate.as_deref(), Some("observed_on"));
+        assert_eq!(dated[0].target, host);
         // A new extraction with the same signature must deliver projection work
         // even though the reviewed phrase binding is unchanged.
         sqlx::query("DELETE FROM jobs WHERE payload->>'kb_id'=$1")

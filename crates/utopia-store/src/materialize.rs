@@ -204,6 +204,26 @@ async fn materialize_in_tx(
     .execute(&mut **tx)
     .await?;
 
+    // A curated event can be projected before its structured time is resolved.
+    // Replace that generated undated projection through the normal retirement
+    // path. Explicitly corrected, human-authored and already dated rows retain
+    // their authority.
+    sqlx::query(
+        "DELETE FROM typed_fact_sources src
+          USING facts t, facts s, relation_types r
+          WHERE src.fact_id = t.id AND src.statement_id = s.id
+            AND t.kb_id = $1 AND s.kb_id = t.kb_id AND r.kb_id = t.kb_id
+            AND r.id = t.predicate_id AND r.temporal = 'event'
+            AND t.from_statement_id IS NOT NULL AND t.supersedes IS NULL
+            AND t.valid_from IS NULL AND s.valid_from IS NOT NULL AND s.valid_from_grade = 'A'
+            AND EXISTS (SELECT 1 FROM fact_evidence fe
+                        JOIN documents d ON d.id = fe.document_id AND d.kb_id = s.kb_id
+                        WHERE fe.fact_id = s.id AND d.external_key LIKE 'statements:soorin-soc-v%:%')",
+    )
+    .bind(kb_id)
+    .execute(&mut **tx)
+    .await?;
+
     // 1b. 隐含行的来源：规则不再批准、触发它的陈述死了或换了签名、实体没了或换了类别词，
     //     来源就删；与 1 同一条规矩，只是来源表是另一张（implied_fact_sources）
     sqlx::query(&format!(
