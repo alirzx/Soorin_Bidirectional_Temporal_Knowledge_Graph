@@ -178,6 +178,7 @@ async fn a_contradiction_points_upstream() -> anyhow::Result<()> {
     };
     let pool = PgPool::connect(&url).await?;
     let f = seed(&pool).await?;
+    let foreign = seed(&pool).await?;
 
     let run = async {
         // Mira works_at Globex（没写结束日期）；Mira ceo_of Acme 自 2024 起
@@ -266,6 +267,9 @@ async fn a_contradiction_points_upstream() -> anyhow::Result<()> {
         let steps = reasoning::blocked_proof(&pool, f.kb, *vid)
             .await?
             .expect("the ghost has a proof");
+        assert!(reasoning::blocked_proof(&pool, foreign.kb, *vid)
+            .await?
+            .is_none());
         assert_eq!(steps.len(), 1);
         assert_eq!(steps[0].fact_id, ceo);
 
@@ -381,5 +385,9 @@ async fn a_contradiction_points_upstream() -> anyhow::Result<()> {
         .bind(f.org)
         .execute(&pool)
         .await;
+    sqlx::query("DELETE FROM organizations WHERE id = $1")
+        .bind(foreign.org)
+        .execute(&pool)
+        .await?;
     run
 }

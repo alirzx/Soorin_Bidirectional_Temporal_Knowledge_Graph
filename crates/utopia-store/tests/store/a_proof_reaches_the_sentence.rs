@@ -163,6 +163,7 @@ async fn a_proof_reaches_the_sentence() -> anyhow::Result<()> {
     };
     let pool = PgPool::connect(&url).await?;
     let f = seed(&pool).await?;
+    let foreign = seed(&pool).await?;
 
     let run = async {
         let ab = asserted(
@@ -196,6 +197,7 @@ async fn a_proof_reaches_the_sentence() -> anyhow::Result<()> {
         let proof = reasoning::proof(&pool, f.kb, ac.id)
             .await?
             .expect("live derivation has a proof");
+        assert!(reasoning::proof(&pool, foreign.kb, ac.id).await?.is_none());
         assert_eq!(proof.derived.id, ac.id);
         assert_eq!(proof.steps.len(), 2);
         assert_eq!(
@@ -249,5 +251,9 @@ async fn a_proof_reaches_the_sentence() -> anyhow::Result<()> {
         .bind(f.org)
         .execute(&pool)
         .await;
+    sqlx::query("DELETE FROM organizations WHERE id = $1")
+        .bind(foreign.org)
+        .execute(&pool)
+        .await?;
     run
 }
