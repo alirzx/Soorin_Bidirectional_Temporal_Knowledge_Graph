@@ -1197,21 +1197,36 @@ fn rendered_checksum(rendered: &Value) -> anyhow::Result<String> {
         .ok_or_else(|| anyhow::anyhow!("soc_statements_document_missing"))
 }
 
-fn current_readiness(document: Option<&Value>, entities: &[Value], relations: &[Value], unsupported: usize, status: &str) -> Value {
+fn current_readiness(
+    document: Option<&Value>,
+    entities: &[Value],
+    relations: &[Value],
+    unsupported: usize,
+    status: &str,
+    entities_truncated: bool,
+    relations_truncated: bool,
+) -> Value {
     let current = document.filter(|d| d["matches_receipt"] == true);
-    let identity_ready = !entities.is_empty() && entities.iter().all(|e|
-        !e["entity_id"].is_null() && e["identity_conflict"].is_null() && e["authority_linked"] == true);
-    let graph = current.is_some_and(|d| d["graph_status"] == "done");
+    let document_ready = current.is_some_and(|d| d["status"] == "ready");
+    let identity_ready = !entities_truncated
+        && !entities.is_empty()
+        && entities.iter().all(|e| {
+            !e["entity_id"].is_null()
+                && e["identity_conflict"].is_null()
+                && e["authority_linked"] == true
+        });
+    let graph = document_ready && current.is_some_and(|d| d["graph_status"] == "done");
     json!({
-        "admitted":true,
-        "document_ready":current.is_some_and(|d| d["status"] == "ready"),
-        "identity_ready":identity_ready,
-        "graph_extracted":graph,
-        "typed_facts_ready":graph && identity_ready && unsupported == 0 &&
+        "admitted": true,
+        "document_ready": document_ready,
+        "identity_ready": identity_ready,
+        "graph_extracted": graph,
+        "typed_facts_ready": graph && identity_ready && !relations_truncated && unsupported == 0 &&
           entities.iter().all(|e| e["type_matches"] == true) &&
           relations.iter().all(|r| r["binding"]["evidence_link_status"] == true),
-        "semantic_index_ready":current.is_some_and(|d| d["all_chunks_embedded"] == true),
-        "receipt_verified":status == "bound",
+        "semantic_index_ready": document_ready && current.is_some_and(|d| d["all_chunks_embedded"] == true),
+        "receipt_verified": status == "bound",
+        "diagnostics_complete": !entities_truncated && !relations_truncated,
     })
 }
 
@@ -1256,6 +1271,8 @@ pub async fn diagnostics(
     ).bind(id.to_string()).bind(kb.to_string())
         .bind(document.as_ref().and_then(|d| d["document_id"].as_str()))
         .fetch_all(&state.pool).await?;
+    let entities_truncated = event["entities"].as_array().is_some_and(|rows| rows.len() > 128);
+    let relations_truncated = event["relations"].as_array().is_some_and(|rows| rows.len() > 512);
     let mut relations = Vec::new();
     let mut unsupported_relations = 0usize;
     for relation in event["relations"]
@@ -1274,11 +1291,11 @@ pub async fn diagnostics(
         json!({"schema_version":"soorin.receipt-diagnostics.v1","receipt_id":id,
         "source_id":source,"source_scope":{"tenant_id":event["tenant_id"],"source_system":event["source_system"],"source_instance":event["source_instance"]},
         "status":status,"delivery_state":delivery,"failure_code":failure,"document":document,"evidence_view":"current_document_version",
-        "readiness":current_readiness(document.as_ref(), &entities, &relations, unsupported_relations,&status),
+        "readiness":current_readiness(document.as_ref(), &entities, &relations, unsupported_relations, &status, entities_truncated, relations_truncated),
         "entities":entities,"relations":relations,"unsupported_relation_count":unsupported_relations,
         "jobs":jobs,"job_limit":30,"relation_limit":512,
-        "relations_truncated":event["relations"].as_array().is_some_and(|rows| rows.len()>512),
-        "entities_truncated":event["entities"].as_array().is_some_and(|rows| rows.len()>128)}),
+        "relations_truncated":relations_truncated,
+        "entities_truncated":entities_truncated}),
     ))
 }
 
@@ -1410,7 +1427,17 @@ mod rendering_tests {
         let entity = json!({"entity_id":"fixture","type_matches":true,"authority_linked":true});
         let relation = json!({"binding":{"evidence_link_status":true}});
         let mut doc = json!({"status":"ready","graph_status":"done","matches_receipt":true,"all_chunks_embedded":false});
-        let check = |doc: &Value, relations: &[Value]| super::current_readiness(Some(doc), std::slice::from_ref(&entity), relations, 0, "bound");
+        let check = |doc: &Value, relations: &[Value]| {
+            super::current_readiness(
+                Some(doc),
+                std::slice::from_ref(&entity),
+                relations,
+                0,
+                "bound",
+                false,
+                false,
+            )
+        };
         let ready = check(&doc, std::slice::from_ref(&relation));
         assert_eq!(ready["typed_facts_ready"], true);
         assert_eq!(ready["semantic_index_ready"], false);
@@ -1419,6 +1446,29 @@ mod rendering_tests {
         let superseded = check(&doc, &[relation]);
         assert_eq!(superseded["graph_extracted"], false);
         assert_eq!(superseded["receipt_verified"], true);
+    }
+
+    #[test]
+    fn truncated_diagnostics_do_not_assert_complete_readiness() {
+        let doc = json!({"status":"ready","graph_status":"done","matches_receipt":true,"all_chunks_embedded":true});
+        let entities = [json!({"entity_id":"fixture","type_matches":true,"authority_linked":true})];
+        let relations = [json!({"binding":{"evidence_link_status":true}})];
+        for (entities_truncated, relations_truncated) in [(true, false), (false, true)] {
+            let ready = super::current_readiness(
+                Some(&doc),
+                &entities,
+                &relations,
+                0,
+                "bound",
+                entities_truncated,
+                relations_truncated,
+            );
+            assert_eq!(ready["diagnostics_complete"], false);
+            assert_eq!(ready["typed_facts_ready"], false);
+            assert_eq!(ready["identity_ready"], !entities_truncated);
+            assert_eq!(ready["receipt_verified"], true);
+            assert_eq!(ready["semantic_index_ready"], true);
+        }
     }
 
     #[test]

@@ -406,7 +406,11 @@ pub async fn status_in_kb(pool: &PgPool, kb_id: Uuid, id: i64) -> AppResult<Opti
 }
 
 /// 认领一个到期任务；没有则返回 None。
-async fn claim_one(owner: &mut sqlx::PgConnection, embed_slots: i64) -> AppResult<Option<Job>> {
+async fn claim_one(
+    owner: &mut sqlx::PgConnection,
+    background_slots: i64,
+    heavy_slots: i64,
+) -> AppResult<Option<Job>> {
     let row = sqlx::query(
         "UPDATE jobs SET status = 'running', locked_at = now(),
                 document_version = CASE WHEN kind IN ('process_document','extract_document') AND
@@ -417,11 +421,16 @@ async fn claim_one(owner: &mut sqlx::PgConnection, embed_slots: i64) -> AppResul
          WHERE id = (
              SELECT id FROM jobs
              WHERE status = 'queued' AND run_at <= now()
+               AND (kind NOT IN ('soc_reembed_document','materialize_inferences') OR
+                 (SELECT count(*) FROM jobs WHERE status='running'
+                   AND kind IN ('soc_reembed_document','materialize_inferences')) < $1)
+               AND (kind NOT IN ('soc_reembed_document','materialize_inferences','extract_document') OR
+                 (SELECT count(*) FROM jobs WHERE status='running'
+                   AND kind IN ('soc_reembed_document','materialize_inferences','extract_document')) < $2)
                AND (kind <> 'soc_reembed_document' OR
-                 ((SELECT count(*) FROM jobs WHERE kind='soc_reembed_document' AND status='running') < $1
-                  AND NOT EXISTS (SELECT 1 FROM jobs active
+                 NOT EXISTS (SELECT 1 FROM jobs active
                     WHERE active.kind='soc_reembed_document' AND active.status='running'
-                      AND active.payload->>'document_id'=jobs.payload->>'document_id')))
+                      AND active.payload->>'document_id'=jobs.payload->>'document_id'))
                AND (kind <> 'soc_ingest' OR (NOT EXISTS (
                  SELECT 1 FROM jobs active WHERE active.status='running' AND active.kind='soc_ingest'
                    AND active.payload->>'source_id'=jobs.payload->>'source_id'
@@ -431,8 +440,6 @@ async fn claim_one(owner: &mut sqlx::PgConnection, embed_slots: i64) -> AppResul
                AND (kind <> 'materialize_inferences' OR NOT EXISTS (
                  SELECT 1 FROM jobs active WHERE active.status='running'
                    AND active.kind='materialize_inferences' AND active.payload->>'kb_id'=jobs.payload->>'kb_id'))
-               AND (kind <> 'materialize_inferences' OR
-                 (SELECT count(*) FROM jobs WHERE kind='materialize_inferences' AND status='running') < $1)
              ORDER BY run_at + CASE WHEN kind IN ('soc_ingest','process_document','extract_document')
                                    THEN interval '-30 seconds' ELSE interval '0' END, id
              FOR UPDATE SKIP LOCKED
@@ -441,7 +448,8 @@ async fn claim_one(owner: &mut sqlx::PgConnection, embed_slots: i64) -> AppResul
          RETURNING id, kind, payload, attempts, max_attempts, locked_at,
            (GREATEST(0, EXTRACT(EPOCH FROM (locked_at - run_at))) * 1000)::bigint AS delay_ms",
     )
-    .bind(embed_slots)
+    .bind(background_slots)
+    .bind(heavy_slots)
     .fetch_optional(owner)
     .await?;
     let Some(row) = row else { return Ok(None) };
@@ -729,7 +737,13 @@ where
             tokio::select! { _ = finished.notified() => {}, _ = tokio::time::sleep(IDLE_POLL) => { sqlx::query("SELECT 1").execute(&mut owner).await?; } }
             continue;
         }
-        match claim_one(&mut owner, cap.saturating_sub(1).clamp(1, 2) as i64).await? {
+        // Optional enrichment shares one allowance. Extraction joins the
+        // heavier admission class so at least one slot remains available for
+        // other jobs when concurrency exceeds one. A single-slot worker can
+        // still drain every class.
+        let heavy_slots = cap.saturating_sub(1).max(1);
+        let background_slots = heavy_slots.min(2);
+        match claim_one(&mut owner, background_slots as i64, heavy_slots as i64).await? {
             Some(job) => {
                 running.fetch_add(1, Ordering::Relaxed);
                 tokio::spawn(execute_claim(
@@ -797,18 +811,18 @@ mod tests {
                      (3,'materialize_typed','{}'),
                      (4,'soc_reembed_document',jsonb_build_object('document_id','one'))")
             .execute(&mut *tx).await?;
-        assert_eq!(claim_one(&mut tx, 1).await?.unwrap().id, 1);
-        assert_eq!(claim_one(&mut tx, 1).await?.unwrap().id, 3);
-        assert!(claim_one(&mut tx, 1).await?.is_none());
-        assert_eq!(claim_one(&mut tx, 2).await?.unwrap().id, 2);
+        assert_eq!(claim_one(&mut tx, 1, 8).await?.unwrap().id, 1);
+        assert_eq!(claim_one(&mut tx, 1, 8).await?.unwrap().id, 3);
+        assert!(claim_one(&mut tx, 1, 8).await?.is_none());
+        assert_eq!(claim_one(&mut tx, 2, 8).await?.unwrap().id, 2);
         sqlx::query("UPDATE jobs SET status='done' WHERE id=2")
             .execute(&mut *tx)
             .await?;
-        assert!(claim_one(&mut tx, 2).await?.is_none());
+        assert!(claim_one(&mut tx, 2, 8).await?.is_none());
         sqlx::query("UPDATE jobs SET status='done' WHERE id=1")
             .execute(&mut *tx)
             .await?;
-        assert_eq!(claim_one(&mut tx, 1).await?.unwrap().id, 4);
+        assert_eq!(claim_one(&mut tx, 1, 8).await?.unwrap().id, 4);
         tx.rollback().await?;
         Ok(())
     }
@@ -833,11 +847,43 @@ mod tests {
         )
         .execute(&mut *tx)
         .await?;
-        assert_eq!(claim_one(&mut tx, 1).await?.unwrap().id, 4);
-        assert_eq!(claim_one(&mut tx, 1).await?.unwrap().id, 1);
-        assert!(claim_one(&mut tx, 1).await?.is_none());
-        assert_eq!(claim_one(&mut tx, 2).await?.unwrap().id, 3);
-        assert!(claim_one(&mut tx, 2).await?.is_none());
+        assert_eq!(claim_one(&mut tx, 1, 8).await?.unwrap().id, 4);
+        assert_eq!(claim_one(&mut tx, 1, 8).await?.unwrap().id, 1);
+        assert!(claim_one(&mut tx, 1, 8).await?.is_none());
+        assert_eq!(claim_one(&mut tx, 2, 8).await?.unwrap().id, 3);
+        assert!(claim_one(&mut tx, 2, 8).await?.is_none());
+        tx.rollback().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mixed_background_and_extraction_share_capacity() -> anyhow::Result<()> {
+        let Some(url) = crate::test_db::url() else {
+            return Ok(());
+        };
+        let pool = PgPool::connect(&url).await?;
+        let mut tx = pool.begin().await?;
+        sqlx::query("CREATE TEMP TABLE jobs (LIKE public.jobs INCLUDING DEFAULTS) ON COMMIT DROP")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "INSERT INTO jobs(id,kind,payload,run_at) VALUES
+            (1,'materialize_inferences','{}',now()-interval '10 minutes'),
+            (2,'soc_reembed_document',jsonb_build_object('document_id','one'),now()-interval '9 minutes'),
+            (3,'extract_document','{}',now()-interval '8 minutes'),
+            (4,'extract_document','{}',now()-interval '7 minutes'),
+            (5,'materialize_typed','{}',now())",
+        )
+        .execute(&mut *tx)
+        .await?;
+        assert_eq!(claim_one(&mut tx, 1, 2).await?.unwrap().id, 1);
+        assert_eq!(claim_one(&mut tx, 1, 2).await?.unwrap().id, 3);
+        assert_eq!(claim_one(&mut tx, 1, 2).await?.unwrap().id, 5);
+        assert!(claim_one(&mut tx, 1, 2).await?.is_none());
+        sqlx::query("UPDATE jobs SET status='done' WHERE id=1")
+            .execute(&mut *tx)
+            .await?;
+        assert_eq!(claim_one(&mut tx, 1, 2).await?.unwrap().id, 2);
         tx.rollback().await?;
         Ok(())
     }
