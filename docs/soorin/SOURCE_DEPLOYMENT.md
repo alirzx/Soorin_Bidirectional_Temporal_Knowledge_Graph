@@ -363,3 +363,11 @@ private networks. DLP continues using its separate HTTPS path.
 The application image runs `python3 -S -m soorin.ops.normalizer_smoke` after switching to UID 65532. Repeat this command inside the selected application image before enabling deliveries. It exercises three synthetic profiles through stdin and stdout without a database or model. The authenticated Preview adds the native validation of identity, schema and checksum. Qualify that separately before Ingest or recovery.
 
 Invalid records and unsupported profiles return 422. Busy and timeout retain their 409 markers. Subprocess and canonical validation failures return 503 with a stable diagnostic code and correlation UUID. Operator logs contain category and correlation only. A historical generic HTTP 500 does not establish which stage failed. No production exception or receipt count was reverified in the source audit.
+
+### Periodic inference freshness
+
+Migration 10010 preserves the old scheduling timestamp as `last_inference_attempt_at`. The public `last_inference_at` begins recording successful scheduled materialization after the upgrade. Disabling inference prevents queued jobs from starting another pass. The configured interval still governs regular refresh and failure cooldown.
+
+Each committed asserted-fact statement advances a KB-local generation. A successful pass acknowledges the generation captured before reading facts. A fact committed during a pass keeps the KB eligible for follow-up. Derived output lives in a separate table and does not advance input generation. Manual materialization keeps its existing execution path. Changes to rule definitions, ontology and time-dependent data continue to receive the periodic refresh.
+
+Replace scheduler workers together when installing migration 10010. Older workers interpret `last_inference_at` as an attempt timestamp. Confirm migration parity, generation convergence and attempt cooldown before enabling the new schedule against preserved production data.

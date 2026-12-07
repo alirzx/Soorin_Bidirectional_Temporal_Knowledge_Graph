@@ -426,8 +426,7 @@ async fn dispatch(st: &state::AppState, job: &utopia_store::jobs::Job) -> anyhow
                 .ok_or_else(|| anyhow::anyhow!("payload 缺少 kb_id"))?;
             mappings::explore_mappings(st, kb_id).await
         }
-        // 定时重推（0002 R1）。**先记时间再推**——推导抛错时也不该让这个库
-        // 在下一分钟被重新扫起来，那会变成一个每分钟失败一次的循环
+        // A failed run retains its cooldown and leaves committed input pending.
         "materialize_inferences" => {
             let kb_id: Uuid = job
                 .payload
@@ -435,8 +434,14 @@ async fn dispatch(st: &state::AppState, job: &utopia_store::jobs::Job) -> anyhow
                 .and_then(|v| v.as_str())
                 .and_then(|s| s.parse().ok())
                 .ok_or_else(|| anyhow::anyhow!("payload 缺少 kb_id"))?;
-            utopia_store::reasoning::mark_inference_ran(&st.pool, kb_id).await?;
+            let Some(generation) =
+                utopia_store::reasoning::start_scheduled_inference(&st.pool, kb_id).await?
+            else {
+                return Ok(());
+            };
             let report = utopia_store::reasoning::materialize(&st.pool, kb_id).await?;
+            utopia_store::reasoning::finish_scheduled_inference(&st.pool, kb_id, generation)
+                .await?;
             // **到点对比**：`materialize` 本来就在拿这一轮算出来的对上库里现有的，
             // 所以「对比」不是新机制。这里只把那次对比的结果留下来给人看——
             // 没有变化时不写，免得台账被每小时一条「什么都没变」淹掉

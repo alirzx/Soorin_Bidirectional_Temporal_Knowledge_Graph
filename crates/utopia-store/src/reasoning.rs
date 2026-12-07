@@ -2763,31 +2763,50 @@ pub async fn decide_defect(
     Ok(())
 }
 
-/// 到点该重推的库。
-///
-/// 与来源同步同一个形状：一个间隔 + 一个上次时间。**从没推过的算到期**——
-/// 刚打开开关的库不该等一个周期才第一次推。
+/// Changed asserted input can run on the next scheduler tick. Keep the
+/// configured periodic refresh for existing time-dependent rules and ontology changes.
 pub async fn due_for_inference(pool: &PgPool) -> AppResult<Vec<Uuid>> {
     Ok(sqlx::query_scalar(
         "SELECT id FROM knowledge_bases
           WHERE materialize_inferences
+            AND (last_inference_attempt_at IS NULL
+                 OR last_inference_attempt_at <= last_inference_at
+                 OR last_inference_attempt_at <= now() - make_interval(mins => inference_interval_minutes))
             AND (last_inference_at IS NULL
-                 OR last_inference_at < now()
-                    - make_interval(mins => inference_interval_minutes))",
+                 OR inference_input_generation > inference_applied_generation
+                 OR last_inference_at <= now() - make_interval(mins => inference_interval_minutes))",
     )
     .fetch_all(pool)
     .await?)
 }
 
-/// 记下这一轮推完的时间。
-///
-/// **推完就记，哪怕什么都没变**：这一列答的是「上次看过没有」，不是「上次改过
-/// 没有」。不记的话没变化的库会每分钟被扫起来重算一遍。
-pub async fn mark_inference_ran(pool: &PgPool, kb_id: Uuid) -> AppResult<()> {
-    sqlx::query("UPDATE knowledge_bases SET last_inference_at = now() WHERE id = $1")
-        .bind(kb_id)
-        .execute(pool)
-        .await?;
+/// Capture committed input immediately before the worker starts reading facts.
+pub async fn start_scheduled_inference(pool: &PgPool, kb_id: Uuid) -> AppResult<Option<i64>> {
+    Ok(sqlx::query_scalar(
+        "UPDATE knowledge_bases SET last_inference_attempt_at = clock_timestamp()
+          WHERE id = $1 AND materialize_inferences RETURNING inference_input_generation",
+    )
+    .bind(kb_id)
+    .fetch_optional(pool)
+    .await?)
+}
+
+/// Only acknowledge the generation captured at the start of successful work.
+pub async fn finish_scheduled_inference(
+    pool: &PgPool,
+    kb_id: Uuid,
+    generation: i64,
+) -> AppResult<()> {
+    sqlx::query(
+        "UPDATE knowledge_bases
+            SET last_inference_at = clock_timestamp(),
+                inference_applied_generation = GREATEST(inference_applied_generation, $2)
+          WHERE id = $1",
+    )
+    .bind(kb_id)
+    .bind(generation)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
