@@ -216,7 +216,7 @@ async fn a_repeated_ack_preserves_the_first_writeback() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn deferred_window_uses_completion_time_and_current_database_payload() -> anyhow::Result<()> {
+async fn deferred_budget_uses_planned_wait_and_current_database_payload() -> anyhow::Result<()> {
     let Some(url) = crate::test_db::url() else {
         return Ok(());
     };
@@ -226,9 +226,13 @@ async fn deferred_window_uses_completion_time_and_current_database_payload() -> 
     let error = anyhow::anyhow!("index busy").context(Deferred::new(Duration::from_secs(17)));
     for seconds_inside_window in [1, 0] {
         let job = running_job(&pool, 2).await?;
-        let since =
-            completed_at - chrono::Duration::seconds(DEFER_WINDOW_SECS - seconds_inside_window);
-        let payload = json!({"deferred_since": since.to_rfc3339(), "kept": "value"});
+        // Several hours of scheduler delay must not consume the planned wait budget.
+        let since = completed_at - chrono::Duration::hours(3);
+        let payload = json!({
+            "deferred_since": since.to_rfc3339(),
+            "deferred_wait_secs": DEFER_WINDOW_SECS - seconds_inside_window,
+            "kept": "value"
+        });
         // handler 可以在认领后更新 payload，窗口起点以已写入数据库的值为准。
         sqlx::query("UPDATE jobs SET payload = $2 WHERE id = $1")
             .bind(job.id)
@@ -239,10 +243,12 @@ async fn deferred_window_uses_completion_time_and_current_database_payload() -> 
         assert!(persist_outcome(&pool, &job, &outcome, completed_at).await?);
         let written = state(&pool, job.id).await?;
         assert_eq!(written.status, "queued");
-        assert_eq!(written.payload, payload);
+        assert_eq!(written.payload["kept"], payload["kept"]);
+        assert_eq!(written.payload["deferred_since"], payload["deferred_since"]);
+        assert_eq!(written.payload["deferred_wait_secs"], DEFER_WINDOW_SECS);
         if seconds_inside_window == 1 {
             assert_eq!(written.attempts, 1, "valid Deferred does not spend budget");
-            assert_eq!(written.run_at, completed_at + chrono::Duration::seconds(17));
+            assert_eq!(written.run_at, completed_at + chrono::Duration::seconds(1));
         } else {
             assert_eq!(
                 written.attempts, 2,
@@ -255,6 +261,38 @@ async fn deferred_window_uses_completion_time_and_current_database_payload() -> 
         }
         remove(&pool, job.id).await?;
     }
+    pool.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn deferred_absolute_age_still_bounds_starved_jobs() -> anyhow::Result<()> {
+    let Some(url) = crate::test_db::url() else {
+        return Ok(());
+    };
+    let pool = PgPool::connect(&url).await?;
+    let job = running_job(&pool, 3).await?;
+    let completed_at = Utc::now();
+    let payload = json!({
+        "deferred_since": (completed_at - chrono::Duration::hours(25)).to_rfc3339(),
+        "deferred_wait_secs": 17
+    });
+    sqlx::query("UPDATE jobs SET payload = $2 WHERE id = $1")
+        .bind(job.id)
+        .bind(payload)
+        .execute(&pool)
+        .await?;
+    let error = anyhow::anyhow!("dependency busy").context(Deferred::new(Duration::from_secs(17)));
+    assert!(persist_outcome(&pool, &job, &JobOutcome::failed(&job, &error), completed_at).await?);
+    let written = state(&pool, job.id).await?;
+    assert_eq!(written.status, "failed");
+    assert_eq!(written.attempts, 3);
+    let class: Option<String> = sqlx::query_scalar("SELECT failure_class FROM jobs WHERE id = $1")
+        .bind(job.id)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(class.as_deref(), Some("unknown"));
+    remove(&pool, job.id).await?;
     pool.close().await;
     Ok(())
 }
@@ -380,7 +418,7 @@ async fn concurrent_projection_deliveries_coalesce_queued_but_not_running() -> a
     }
     assert_eq!(deliveries.len(), 1);
     let first = deliveries[0];
-    let marked = json!({"synthetic":true,"deferred_since":"internal"});
+    let marked = json!({"synthetic":true,"deferred_since":"internal","deferred_wait_secs":17});
     assert!(super::enqueue_unless_queued(&pool, &kind, marked)
         .await?
         .is_none());

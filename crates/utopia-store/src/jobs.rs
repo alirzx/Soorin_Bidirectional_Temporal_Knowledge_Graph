@@ -28,6 +28,7 @@ pub struct Job {
 fn delivery_payload(mut payload: serde_json::Value) -> serde_json::Value {
     if let Some(fields) = payload.as_object_mut() {
         fields.remove("deferred_since");
+        fields.remove("deferred_wait_secs");
     }
     payload
 }
@@ -74,7 +75,7 @@ pub async fn enqueue_unless_pending(
          SELECT $1, $2, now() + make_interval(secs => $3)
           WHERE NOT EXISTS (SELECT 1 FROM jobs
                              WHERE kind = $1 AND (payload = $2 OR
-                                   (payload ? 'deferred_since' AND payload - 'deferred_since' = $2))
+                                   (payload ? 'deferred_since' AND payload - ARRAY['deferred_since','deferred_wait_secs'] = $2))
                                AND status IN ('queued', 'running'))
          RETURNING id",
     )
@@ -133,7 +134,7 @@ pub async fn enqueue_unless_queued_tx(
             SELECT 1 FROM jobs WHERE kind = $1 AND status = 'queued' AND
               CASE WHEN kind = 'soc_reembed_document' THEN
                 payload->>'document_id' = ($2::jsonb)->>'document_id'
-              ELSE payload = $2 OR (payload ? 'deferred_since' AND payload - 'deferred_since' = $2)
+              ELSE payload = $2 OR (payload ? 'deferred_since' AND payload - ARRAY['deferred_since','deferred_wait_secs'] = $2)
               END)
          RETURNING id",
     )
@@ -162,7 +163,7 @@ pub async fn enqueue_unless_queued_after(
         "INSERT INTO jobs (kind, payload, run_at)
          SELECT $1, $2, now() + make_interval(secs => $3)
           WHERE NOT EXISTS (SELECT 1 FROM jobs WHERE kind = $1 AND (payload = $2 OR
-                                   (payload ? 'deferred_since' AND payload - 'deferred_since' = $2)) AND status = 'queued')
+                                   (payload ? 'deferred_since' AND payload - ARRAY['deferred_since','deferred_wait_secs'] = $2)) AND status = 'queued')
          RETURNING id",
     )
     .bind(kind)
@@ -343,7 +344,7 @@ pub async fn requeue_with_policy(
         "UPDATE jobs j
             SET status = 'queued', attempts = 0, run_at = now(), updated_at = now(),
                 failure_class = NULL, last_error = NULL,
-                payload = CASE WHEN jsonb_typeof(payload)='object' THEN payload - 'deferred_since' ELSE payload END
+                payload = CASE WHEN jsonb_typeof(payload)='object' THEN payload - ARRAY['deferred_since','deferred_wait_secs'] ELSE payload END
           WHERE j.status = 'failed' AND j.kind <> 'hydrate_rss_entry'
             AND ($4 OR j.failure_class IS DISTINCT FROM 'terminal')
             AND ($1::text IS NULL OR j.kind = $1)
@@ -487,6 +488,8 @@ fn retry_delay(attempts: i32, max_attempts: i32, terminal: bool) -> Option<i64> 
 /// 一条任务最多连续等多久（见 `mark_failed`）。一小时够一个大本体在远端嵌入模型上
 /// 补齐；过了还没好，多半是补齐任务自己在失败，该让这条抽取按失败处理、被人看见
 pub const DEFER_WINDOW_SECS: i64 = 60 * 60;
+// A separate wall-clock ceiling bounds indefinitely starved dependencies.
+const DEFER_MAX_AGE_SECS: i64 = 24 * 60 * 60;
 
 fn deferred_retry_secs(retry_in: std::time::Duration) -> i64 {
     // 截断到秒：底层 `run_at` 是 timestamptz，亚秒精度存不住，而几十毫秒也不值得
@@ -567,25 +570,32 @@ async fn persist_outcome(
     };
 
     if let Some(secs) = deferred_secs {
-        // Deferred 退回认领消耗的次数；等待窗口耗尽后才走普通失败预算。
-        // 等待窗口和下次运行时刻固定在 handler 完成时，不随写回重试滑动。
+        // Charge only the requested dependency retry delay, not time spent
+        // overdue in the scheduler. Legacy rows start with zero charged wait
+        // but retain their original first-deferred timestamp and age ceiling.
+        // Both limits survive restarts and fenced acknowledgement retries.
         let res = sqlx::query(
             "UPDATE jobs SET status = 'queued', failure_class = 'deferred', last_error = $2,
                     attempts = GREATEST(0, attempts - 1),
-                    run_at = $4::timestamptz + make_interval(secs => $5::float8),
-                    payload = payload || jsonb_build_object('deferred_since',
-                        COALESCE(payload->>'deferred_since', $4::timestamptz::text)),
+                    run_at = $4::timestamptz + make_interval(secs =>
+                        LEAST($5, $6 - COALESCE((payload->>'deferred_wait_secs')::bigint, 0))::float8),
+                    payload = payload || jsonb_build_object(
+                        'deferred_since', COALESCE(payload->>'deferred_since', $4::timestamptz::text),
+                        'deferred_wait_secs', LEAST($6,
+                            COALESCE((payload->>'deferred_wait_secs')::bigint, 0) + LEAST($5, $6))),
                     updated_at = now()
              WHERE id = $1 AND status = 'running' AND locked_at = $3
+               AND COALESCE((payload->>'deferred_wait_secs')::bigint, 0) < $6
                AND COALESCE((payload->>'deferred_since')::timestamptz, $4)
-                   > $4 - make_interval(secs => $6::float8)",
+                   > $4 - make_interval(secs => $7::float8)",
         )
         .bind(job.id)
         .bind(error)
         .bind(job.locked_at)
         .bind(completed_at)
-        .bind(*secs as f64)
-        .bind(DEFER_WINDOW_SECS as f64)
+        .bind(*secs)
+        .bind(DEFER_WINDOW_SECS)
+        .bind(DEFER_MAX_AGE_SECS as f64)
         .execute(pool)
         .await?;
         if res.rows_affected() > 0 {
@@ -596,6 +606,13 @@ async fn persist_outcome(
         // 0 行也可能是旧领取；普通失败分支保留相同保护，不能覆盖新执行。
     }
 
+    // Exhausted deferrals are ordinary recoverable failures, not active waits.
+    // Keep the existing public failure-class enum compatible.
+    let class = if deferred_secs.is_some() {
+        "unknown"
+    } else {
+        *class
+    };
     let status = if backoff_secs.is_some() {
         "queued"
     } else {
@@ -614,10 +631,13 @@ async fn persist_outcome(
     .bind(error)
     .bind(backoff_secs.map(|secs| secs as f64))
     .bind(completed_at)
-    .bind(*class)
+    .bind(class)
     .execute(pool)
     .await?;
     if res.rows_affected() > 0 {
+        if deferred_secs.is_some() {
+            tracing::warn!(job_id=job.id, job_kind=%job.kind, "job.dependency_wait_exhausted");
+        }
         if let Some(delay) = backoff_secs {
             tracing::debug!(job_id=job.id, job_kind=%job.kind, attempt=job.attempts,
                 failure_class=class, retry_delay_seconds=*delay, fenced=true, "job.retry_scheduled");

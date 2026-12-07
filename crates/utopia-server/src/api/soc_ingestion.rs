@@ -1267,7 +1267,8 @@ pub async fn diagnostics(
     let jobs: Vec<Value> = sqlx::query_scalar(
         "SELECT jsonb_build_object('job_id',id,'kind',kind,'status',status,'attempts',attempts,
           'max_attempts',max_attempts,'run_at',run_at,'updated_at',updated_at,
-          'failure_class',failure_class,'deferred_since',payload->'deferred_since') FROM jobs
+          'failure_class',failure_class,'deferred_since',payload->'deferred_since',
+           'deferred_wait_secs',payload->'deferred_wait_secs') FROM jobs
          WHERE payload->>'receipt_id'=$1 OR (payload->>'kb_id'=$2 AND kind IN ('align_types','align_phrases','materialize_typed'))
          OR payload->>'document_id'=$3 ORDER BY id DESC LIMIT 30"
     ).bind(id.to_string()).bind(kb.to_string())
