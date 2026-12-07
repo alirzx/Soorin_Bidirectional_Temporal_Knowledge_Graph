@@ -941,7 +941,9 @@ async fn process_locked(
     .fetch_optional(&state.pool)
     .await?;
     let Some(document_id) = document_id else {
-        return Err(wait_for_dependency("soc_materialization_pending; document pending"));
+        return Err(wait_for_dependency(
+            "soc_materialization_pending; document pending",
+        ));
     };
     let entities = receipt_entities(&state.pool, kb, event).await?;
     if entities.iter().any(|e| !e["identity_conflict"].is_null()) {
@@ -1271,8 +1273,12 @@ pub async fn diagnostics(
     ).bind(id.to_string()).bind(kb.to_string())
         .bind(document.as_ref().and_then(|d| d["document_id"].as_str()))
         .fetch_all(&state.pool).await?;
-    let entities_truncated = event["entities"].as_array().is_some_and(|rows| rows.len() > 128);
-    let relations_truncated = event["relations"].as_array().is_some_and(|rows| rows.len() > 512);
+    let entities_truncated = event["entities"]
+        .as_array()
+        .is_some_and(|rows| rows.len() > 128);
+    let relations_truncated = event["relations"]
+        .as_array()
+        .is_some_and(|rows| rows.len() > 512);
     let mut relations = Vec::new();
     let mut unsupported_relations = 0usize;
     for relation in event["relations"]
@@ -1441,7 +1447,10 @@ mod rendering_tests {
         let ready = check(&doc, std::slice::from_ref(&relation));
         assert_eq!(ready["typed_facts_ready"], true);
         assert_eq!(ready["semantic_index_ready"], false);
-        assert_eq!(check(&doc, &[json!({"binding":{"evidence_link_status":false}})])["typed_facts_ready"], false);
+        assert_eq!(
+            check(&doc, &[json!({"binding":{"evidence_link_status":false}})])["typed_facts_ready"],
+            false
+        );
         doc["matches_receipt"] = json!(false);
         let superseded = check(&doc, &[relation]);
         assert_eq!(superseded["graph_extracted"], false);
