@@ -117,7 +117,7 @@ run status
 
 Preflight checks the project inventory and volume names. After validating images,
 up creates both new volumes and invokes Compose with builds and pulls disabled.
-The init hook provisions utopia_app. Schema version 110 includes migration 10009.
+The init hook provisions utopia_app. Schema version 111 includes migration 10010.
 Register the first administrator through the private HTTPS origin or direct HTTP
 bound to loopback. In Admin → Deployment, close registration and confirm a second
 unauthenticated registration is refused. The database registration setting takes

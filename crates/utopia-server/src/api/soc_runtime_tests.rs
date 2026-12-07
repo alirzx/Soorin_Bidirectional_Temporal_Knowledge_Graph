@@ -350,8 +350,11 @@ async fn receipt_replay_materialization_binding_and_tenant_isolation() -> anyhow
         "SELECT id,kind,payload,attempts,max_attempts,now() AS locked_at FROM jobs WHERE kind='soc_reembed_document' AND payload->>'document_id'=$1",
     ).bind(doc.to_string()).fetch_one(&pool).await?;
     let unavailable = crate::dispatch(&state, &enrichment).await.unwrap_err();
+    let rate_limit = utopia_llm::rate_limited(&unavailable).unwrap_or_else(|| {
+        panic!("synthetic embedding provider did not classify 429: {unavailable:#}")
+    });
     assert_eq!(
-        utopia_llm::rate_limited(&unavailable).unwrap().retry_after,
+        rate_limit.retry_after,
         Some(std::time::Duration::from_secs(2))
     );
     let search_path = format!("/api/v1/kbs/{kb}/search");
