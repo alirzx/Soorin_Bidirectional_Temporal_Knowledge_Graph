@@ -133,8 +133,8 @@ async fn terminal_wins_over_deferred_when_both_attached() -> anyhow::Result<()> 
     Ok(())
 }
 
-/// 等也有期限：从第一次挂回去算起超过 `DEFER_WINDOW_SECS` 还在等，就按普通失败
-/// 退避、烧预算。等的那件事自己一直失败时，任务不该每 30 秒醒一次、永远排着
+/// Exhausted scheduled dependency waits spend the ordinary retry budget.
+/// Scheduler lateness alone does not consume that budget.
 #[tokio::test]
 async fn a_wait_past_its_window_is_a_failure() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
@@ -164,11 +164,13 @@ async fn a_wait_past_its_window_is_a_failure() -> anyhow::Result<()> {
     let job: jobs::Job = sqlx::query_as(
         "INSERT INTO jobs (kind, payload, status, attempts, max_attempts, locked_at)
          VALUES ('extract_document',
-                 jsonb_build_object('deferred_since', (now() - make_interval(secs => $1::float8))::text),
+                 jsonb_build_object('deferred_since', (now() - make_interval(secs => $1::float8))::text,
+                                    'deferred_wait_secs', $2::bigint),
                  'running', 1, 3, now())
          RETURNING id, kind, payload, attempts, max_attempts, locked_at",
     )
     .bind((jobs::DEFER_WINDOW_SECS + 60) as f64)
+    .bind(jobs::DEFER_WINDOW_SECS)
     .fetch_one(&pool)
     .await?;
     let stale = job.id;
@@ -180,6 +182,11 @@ async fn a_wait_past_its_window_is_a_failure() -> anyhow::Result<()> {
             .await?;
     assert_eq!(status, "queued", "还有预算，按退避重排");
     assert_eq!(attempts, 1, "过了期限的等待要烧预算，attempts 不再退回");
+    let class: Option<String> = sqlx::query_scalar("SELECT failure_class FROM jobs WHERE id=$1")
+        .bind(stale)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(class.as_deref(), Some("unknown"));
 
     sqlx::query("DELETE FROM jobs WHERE id = ANY($1)")
         .bind(vec![fresh, stale])
