@@ -5,6 +5,7 @@
 //! 目标数经 AtomicUsize 热读——系统设置里改并发即时生效，无需重启。
 
 use chrono::{DateTime, Utc};
+use futures_util::FutureExt;
 use sqlx::{postgres::PgListener, FromRow, PgPool, Postgres, Row, Transaction};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -740,12 +741,15 @@ where
     tracing::info!(recovered, "queue ownership acquired");
     tracing::debug!(recovered, "job.recovered");
     let finished = Arc::new(tokio::sync::Notify::new());
+    // Drop aborts all in-flight handlers when this queue owner exits.
+    let mut claims = tokio::task::JoinSet::new();
     tracing::info!(
         concurrency = concurrency.load(Ordering::Relaxed),
         "jobs worker 已启动"
     );
     let mut listener = listen_for_jobs(&pool).await;
     loop {
+        while claims.try_join_next().is_some() {}
         if pool.is_closed() {
             return Ok(());
         }
@@ -766,7 +770,7 @@ where
         match claim_one(&mut owner, background_slots as i64, heavy_slots as i64).await? {
             Some(job) => {
                 running.fetch_add(1, Ordering::Relaxed);
-                tokio::spawn(execute_claim(
+                claims.spawn(execute_claim(
                     pool.clone(),
                     job,
                     handler.clone(),
@@ -794,7 +798,10 @@ async fn execute_claim<F, Fut>(
     Fut: std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
 {
     let claimed = job.clone();
-    let outcome = match tokio::spawn(async move { handler(claimed).await }).await {
+    let outcome = match std::panic::AssertUnwindSafe(async move { handler(claimed).await })
+        .catch_unwind()
+        .await
+    {
         Ok(Ok(())) => JobOutcome::Done,
         Ok(Err(error)) => JobOutcome::failed(&job, &error),
         Err(_) => JobOutcome::failed(&job, &anyhow::anyhow!("worker_handler_interrupted")),

@@ -536,3 +536,35 @@ async fn enrichment_delivery_uses_document_identity_and_preserves_a_successor() 
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn aborting_claim_cancels_the_handler_without_acknowledging_the_job() -> anyhow::Result<()> {
+    let Some(url) = crate::test_db::url() else {
+        return Ok(());
+    };
+    let pool = PgPool::connect(&url).await?;
+    let job = running_job(&pool, 1).await?;
+    let id = job.id;
+    let (started, running) = tokio::sync::oneshot::channel();
+    let (guard, dropped) = tokio::sync::oneshot::channel::<()>();
+    let mut claims = tokio::task::JoinSet::new();
+    claims.spawn(super::execute_claim(
+        pool.clone(),
+        job,
+        move |_| async move {
+            let _guard = guard;
+            let _ = started.send(());
+            std::future::pending::<anyhow::Result<()>>().await
+        },
+        std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+        std::sync::Arc::new(tokio::sync::Notify::new()),
+    ));
+    tokio::time::timeout(std::time::Duration::from_secs(3), running).await??;
+    claims.shutdown().await;
+    assert!(
+        dropped.await.is_err(),
+        "aborted claims must drop the handler future"
+    );
+    assert_eq!(state(&pool, id).await?.status, "running");
+    remove(&pool, id).await
+}

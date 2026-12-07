@@ -373,3 +373,5 @@ Each committed asserted-fact statement advances a KB-local generation. A success
 Replace scheduler workers together when installing migration 10010. Older workers interpret `last_inference_at` as an attempt timestamp. Confirm migration parity, generation convergence and attempt cooldown before enabling the new schedule against preserved production data.
 
 Exact admitted receipt replay preserves its current status, job and update time. An abandoned nonterminal receipt can still receive a job when the recorded job is missing. Terminal repair remains an explicit operator action. The receiver continues to scope identity by source and knowledge base. Use the existing `replayed` flag and receipt status to distinguish replay from completion.
+
+The job supervisor now owns the handler futures it dispatches. If the queue owner exits, its handlers are cancelled rather than detached. The next owner recovers the still-running rows and the existing writeback fence rejects the previous claim. Graceful shutdown still drains in-flight work. Committed effects before cancellation must remain idempotent.
