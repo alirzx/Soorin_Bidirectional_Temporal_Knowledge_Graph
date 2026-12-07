@@ -441,30 +441,57 @@ async fn admit(
     } else {
         None
     };
-    let (receipt,status):(Uuid,String) = match prior {
-        Some(receipt) => receipt,
-        None => sqlx::query_as("INSERT INTO soorin_ingestion_receipts(id,kb_id,source_id,source_key,checksum,payload,acceptance_run) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(source_id,source_key,checksum) DO UPDATE SET updated_at=now() RETURNING id,status")
-            .bind(proposed).bind(source.kb_id).bind(source_id).bind(key).bind(checksum).bind(&event).bind(run).fetch_one(&mut *tx).await?,
-    };
-    let existing:Option<(i64,String)>=sqlx::query_as("SELECT j.id,j.status FROM jobs j JOIN soorin_ingestion_receipts r ON r.job_id=j.id WHERE r.id=$1").bind(receipt).fetch_optional(&mut *tx).await?;
-    let job = if matches!(status.as_str(), "bound" | "quarantined") || existing.is_some() {
-        existing.map(|(id, _)| id)
+    let (receipt, status): (Uuid, String) = if let Some(receipt) = prior {
+        receipt
     } else {
-        Some(
-            utopia_store::jobs::enqueue_with_max_attempts_tx(
-                &mut tx,
-                "soc_ingest",
-                json!({"receipt_id":receipt,"kb_id":source.kb_id,"source_id":source_id}),
-                5,
-            )
-            .await?,
+        let inserted = sqlx::query_as(
+            "INSERT INTO soorin_ingestion_receipts(id,kb_id,source_id,source_key,checksum,payload,acceptance_run)
+             VALUES($1,$2,$3,$4,$5,$6,$7)
+             ON CONFLICT(source_id,source_key,checksum) DO NOTHING RETURNING id,status",
         )
+        .bind(proposed).bind(source.kb_id).bind(source_id).bind(&key).bind(checksum).bind(&event).bind(run)
+        .fetch_optional(&mut *tx).await?;
+        match inserted {
+            Some(row) => row,
+            None => {
+                sqlx::query_as(
+                    "SELECT id,status FROM soorin_ingestion_receipts
+                 WHERE kb_id=$1 AND source_id=$2 AND source_key=$3 AND checksum=$4
+                   AND acceptance_run IS NOT DISTINCT FROM $5",
+                )
+                .bind(source.kb_id)
+                .bind(source_id)
+                .bind(&key)
+                .bind(checksum)
+                .bind(run)
+                .fetch_one(&mut *tx)
+                .await?
+            }
+        }
     };
-    sqlx::query("UPDATE soorin_ingestion_receipts SET job_id=$2 WHERE id=$1")
-        .bind(receipt)
-        .bind(job)
-        .execute(&mut *tx)
+    let existing: Option<i64> = sqlx::query_scalar(
+        "SELECT j.id FROM jobs j JOIN soorin_ingestion_receipts r ON r.job_id=j.id WHERE r.id=$1",
+    )
+    .bind(receipt)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let job = if !matches!(status.as_str(), "bound" | "quarantined") && existing.is_none() {
+        let id = utopia_store::jobs::enqueue_with_max_attempts_tx(
+            &mut tx,
+            "soc_ingest",
+            json!({"receipt_id":receipt,"kb_id":source.kb_id,"source_id":source_id}),
+            5,
+        )
         .await?;
+        sqlx::query("UPDATE soorin_ingestion_receipts SET job_id=$2 WHERE id=$1")
+            .bind(receipt)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        Some(id)
+    } else {
+        existing
+    };
     tx.commit().await?;
     tracing::debug!(%source_id, kb_id=%source.kb_id, receipt_id=%receipt, job_id=?job,
         replayed=receipt!=proposed, duration_ms=started.elapsed().as_millis(), "soc.receipt_created");

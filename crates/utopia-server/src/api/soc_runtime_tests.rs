@@ -239,6 +239,15 @@ async fn receipt_replay_materialization_binding_and_tenant_isolation() -> anyhow
     )
     .await?;
     assert_eq!(status, 200, "{receipt}");
+    let received: Uuid = receipt["receipt_id"].as_str().unwrap().parse()?;
+    let receipt_timestamp = || {
+        sqlx::query_scalar::<_, chrono::DateTime<chrono::Utc>>(
+            "SELECT updated_at FROM soorin_ingestion_receipts WHERE id=$1",
+        )
+        .bind(received)
+        .fetch_one(&pool)
+    };
+    let original_update = receipt_timestamp().await?;
     let (status, replay) = call(app.clone(), path, "synthetic-only-token", event).await?;
     assert_eq!(status, 200);
     assert_eq!(receipt["receipt_id"], replay["receipt_id"]);
@@ -269,6 +278,7 @@ async fn receipt_replay_materialization_binding_and_tenant_isolation() -> anyhow
         assert_eq!(status, 200);
         assert_eq!(value["job_id"], receipt["job_id"]);
     }
+    assert_eq!(receipt_timestamp().await?, original_update);
     let id = receipt["receipt_id"].as_str().unwrap().parse()?;
     // No asynchronous graph yet: durable receipt remains submitted for retry.
     // A competing owner is preserved, and contention does not consume retries.
