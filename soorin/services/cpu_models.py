@@ -53,7 +53,11 @@ class Engine:
         self.model = model
         self.duplicate_inputs_avoided = 0
         self.calls = 0
+        self.failed_calls = 0
+        self.input_items = 0
+        self.model_input_items = 0
         self.total_seconds = 0.0
+        self.stats_lock = threading.Lock()
         self.lock = threading.Lock()
 
     def load(self) -> None:
@@ -96,20 +100,34 @@ class Engine:
         else:
             raise ValueError("endpoint does not match service role")
 
+    def snapshot(self) -> dict[str, Any]:
+        # Health checks must not wait behind model execution.
+        with self.stats_lock:
+            return {"calls": self.calls, "failed_calls": self.failed_calls,
+                    "input_items": self.input_items,
+                    "model_input_items": self.model_input_items,
+                    "duplicate_inputs_avoided": self.duplicate_inputs_avoided,
+                    "inference_seconds": self.total_seconds}
+
     def infer(self, path: str, body: dict[str, Any]) -> Any:
         self.validate_request(path, body)
         with self.lock:
             self.load()
             started = time.perf_counter()
+            batch = body.get("texts", body.get("input"))
+            input_items = len(batch) if isinstance(batch, list) else 1
+            model_items = 0
+            failed = True
             try:
                 if path == "/v1/embeddings" and self.role == "embedding":
                     rows = texts(body.get("input"))
                     unique = list(dict.fromkeys(rows))
+                    model_items = len(unique)
                     vectors = self.model.encode(unique, batch_size=4, normalize_embeddings=True, show_progress_bar=False).tolist()
                     if len(vectors) != len(unique) or any(len(v) != 1024 or any(not math.isfinite(x) for x in v) or not any(v) for v in vectors):
                         raise ValueError("model returned invalid embedding dimensions")
                     by_text = dict(zip(unique, vectors))
-                    self.duplicate_inputs_avoided += len(rows) - len(unique)
+                    failed = False
                     return {"object": "list", "model": self.name, "data": [
                         {"object": "embedding", "index": i, "embedding": by_text[row]} for i, row in enumerate(rows)
                     ]}
@@ -117,20 +135,29 @@ class Engine:
                     query = texts(body.get("query"))[0]
                     rows = texts(body.get("texts"))
                     unique = list(dict.fromkeys(rows))
+                    model_items = len(unique)
                     scores = self.model.predict([(query, row) for row in unique], batch_size=4, show_progress_bar=False).tolist()
                     if len(scores) != len(unique) or any(not math.isfinite(float(score)) for score in scores):
                         raise ValueError("model returned invalid scores")
                     by_text = dict(zip(unique, scores))
-                    self.duplicate_inputs_avoided += len(rows) - len(unique)
+                    failed = False
                     return sorted([{"index": i, "score": float(by_text[row])} for i, row in enumerate(rows)], key=lambda row: (-row["score"], row["index"]))
                 if path == "/ner" and self.role == "ner":
                     text = texts(body.get("text"))[0]
+                    model_items = 1
                     proposals = [dict(asdict(row), model_version=self.name) for row in self.model.extract(text)]
+                    failed = False
                     return {"model": self.name, "review_required": True, "proposals": proposals}
                 raise ValueError("endpoint does not match service role")
             finally:
-                self.calls += 1
-                self.total_seconds += time.perf_counter() - started
+                elapsed = time.perf_counter() - started
+                with self.stats_lock:
+                    self.calls += 1
+                    self.failed_calls += int(failed)
+                    self.input_items += input_items
+                    self.model_input_items += model_items
+                    self.duplicate_inputs_avoided += input_items - model_items
+                    self.total_seconds += elapsed
 
 
 def initialize(role: str, cache: str) -> str:
@@ -255,8 +282,7 @@ def serve(engine: Engine, host: str, port: int,
                     "device": "cpu", "dimension": 1024 if engine.role == "embedding" else None,
                     "max_batch": MAX_BATCH, "max_chars": MAX_CHARS, "max_bytes": MAX_BYTES,
                     "max_tokens": 512, "inference_concurrency": 1, "queue_capacity": gate.queue_capacity,
-                    "duplicate_inputs_avoided": engine.duplicate_inputs_avoided,
-                    "queue_timeout_seconds": gate.wait_seconds, "calls": engine.calls, "inference_seconds": engine.total_seconds, **gate.snapshot()})
+                    "queue_timeout_seconds": gate.wait_seconds, **engine.snapshot(), **gate.snapshot()})
             else:
                 self.respond(404, {"error": "not_found"})
 

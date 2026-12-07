@@ -99,6 +99,23 @@ class CpuServiceTests(unittest.TestCase):
         self.assertEqual(rank.model.pairs, [("q", "test A"), ("q", "test B")])
         self.assertEqual([r["index"] for r in result], [1, 0, 2])
 
+    def test_model_counters_distinguish_requests_items_and_failures(self):
+        engine = Engine("reranker", "/missing", model=Scores())
+        params = {"query": "q", "texts": ["one", "two", "one"]}
+        engine.infer("/rerank", params)
+        with patch.object(engine.model, "predict", side_effect=RuntimeError("synthetic")):
+            with self.assertRaises(RuntimeError):
+                engine.infer("/rerank", params)
+        with self.assertRaises(ValueError):
+            engine.infer("/rerank", {"query": "q", "texts": []})
+        stats = engine.snapshot()
+        self.assertEqual(stats["calls"], 2)
+        self.assertEqual(stats["failed_calls"], 1)
+        self.assertEqual(stats["input_items"], 6)
+        self.assertEqual(stats["model_input_items"], 4)
+        self.assertEqual(stats["duplicate_inputs_avoided"], 2)
+        self.assertGreaterEqual(stats["inference_seconds"], 0)
+
     def test_batch_and_model_confusion_rejected_without_loading_weights(self):
         for value in ([], ["x"] * 17, [""], ["x" * 16001]):
             with self.assertRaises(ValueError):
