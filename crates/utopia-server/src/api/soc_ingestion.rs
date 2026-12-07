@@ -929,33 +929,20 @@ async fn process_locked(
         ));
     }
     let key = external_key;
-    let expected_sha = if matches!(
-        event["curated_payload_version"].as_str(),
-        Some("agentic-soc.triage-result.v1" | "agentic-soc.case-record.v1")
-    ) {
-        Some(
-            super::sources_routes::statements_document_checksum(&serde_json::to_vec(&rendered)?)
-                .map_err(anyhow::Error::msg)?
-                .ok_or_else(|| anyhow::anyhow!("soc_derived_document_missing"))?,
-        )
-    } else {
-        None
-    };
-    let ready: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM documents WHERE source_id=$1 AND external_key=$2
-         AND deleted_at IS NULL AND status='ready' AND graph_status='done'
-         AND ($3::text IS NULL OR sha256=$3))",
+    let expected_sha = rendered_checksum(&rendered)?;
+    let document_id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM documents WHERE kb_id=$1 AND source_id=$2 AND external_key=$3
+         AND deleted_at IS NULL AND status='ready' AND graph_status='done' AND sha256=$4",
     )
+    .bind(kb)
     .bind(source_id)
     .bind(&key)
-    .bind(expected_sha.as_deref())
-    .fetch_one(&state.pool)
+    .bind(&expected_sha)
+    .fetch_optional(&state.pool)
     .await?;
-    if !ready {
-        return Err(wait_for_dependency(
-            "soc_materialization_pending; document pending",
-        ));
-    }
+    let Some(document_id) = document_id else {
+        return Err(wait_for_dependency("soc_materialization_pending; document pending"));
+    };
     let entities = receipt_entities(&state.pool, kb, event).await?;
     if entities.iter().any(|e| !e["identity_conflict"].is_null()) {
         return Err(anyhow::Error::new(utopia_core::Terminal).context("soc_identity_conflict"));
@@ -984,15 +971,17 @@ async fn process_locked(
     }
     let updated = sqlx::query(
         "UPDATE soorin_ingestion_receipts SET status='bound',failure_code=NULL,updated_at=now()
-         WHERE id=$1 AND ($4::text IS NULL OR EXISTS (
-             SELECT 1 FROM documents WHERE source_id=$2 AND external_key=$3 AND sha256=$4
-             AND deleted_at IS NULL AND status='ready' AND graph_status='done'
-         ))",
+         WHERE id=$1 AND kb_id=$5 AND source_id=$2 AND status='submitted' AND EXISTS (
+             SELECT 1 FROM documents WHERE id=$6 AND kb_id=$5 AND source_id=$2 AND external_key=$3 AND sha256=$4
+             AND deleted_at IS NULL AND status='ready' AND graph_status='done' FOR SHARE
+         )",
     )
     .bind(id)
     .bind(source_id)
     .bind(&key)
-    .bind(expected_sha.as_deref())
+    .bind(&expected_sha)
+    .bind(kb)
+    .bind(document_id)
     .execute(&state.pool)
     .await?;
     if updated.rows_affected() != 1 {
@@ -1202,6 +1191,30 @@ async fn relation_status(
     Ok(json!({"expected_relation_key":predicate,"source_phrase":phrase,"binding":detail}))
 }
 
+fn rendered_checksum(rendered: &Value) -> anyhow::Result<String> {
+    super::sources_routes::statements_document_checksum(&serde_json::to_vec(rendered)?)
+        .map_err(anyhow::Error::msg)?
+        .ok_or_else(|| anyhow::anyhow!("soc_statements_document_missing"))
+}
+
+fn current_readiness(document: Option<&Value>, entities: &[Value], relations: &[Value], unsupported: usize, status: &str) -> Value {
+    let current = document.filter(|d| d["matches_receipt"] == true);
+    let identity_ready = !entities.is_empty() && entities.iter().all(|e|
+        !e["entity_id"].is_null() && e["identity_conflict"].is_null() && e["authority_linked"] == true);
+    let graph = current.is_some_and(|d| d["graph_status"] == "done");
+    json!({
+        "admitted":true,
+        "document_ready":current.is_some_and(|d| d["status"] == "ready"),
+        "identity_ready":identity_ready,
+        "graph_extracted":graph,
+        "typed_facts_ready":graph && identity_ready && unsupported == 0 &&
+          entities.iter().all(|e| e["type_matches"] == true) &&
+          relations.iter().all(|r| r["binding"]["evidence_link_status"] == true),
+        "semantic_index_ready":current.is_some_and(|d| d["all_chunks_embedded"] == true),
+        "receipt_verified":status == "bound",
+    })
+}
+
 /// A bounded, payload-free explanation of one receipt's graph dependencies.
 pub async fn diagnostics(
     State(state): State<AppState>,
@@ -1215,12 +1228,15 @@ pub async fn diagnostics(
     let rendered = render(&event)?;
     let key = format!("statements:{}", field(&rendered, "external_id")?);
     let document: Option<Value> = sqlx::query_scalar(
-        "SELECT jsonb_build_object('document_id',id,'status',status,'graph_status',graph_status,'document_version',(SELECT COALESCE(MAX(version),1) FROM document_versions WHERE document_id=documents.id))
+        "SELECT jsonb_build_object('document_id',id,'status',status, 'graph_status',graph_status,'matches_receipt',sha256=$4,
+         'all_chunks_embedded',(SELECT COUNT(*)>0 AND COUNT(embedding)=COUNT(*) FROM chunks
+           WHERE document_id=documents.id AND superseded_at IS NULL),'document_version' ,(SELECT COALESCE(MAX(version),1) FROM document_versions WHERE document_id=documents.id))
          FROM documents WHERE kb_id=$1 AND source_id=$2 AND external_key=$3 AND deleted_at IS NULL",
     )
     .bind(kb)
     .bind(source)
     .bind(&key)
+    .bind(rendered_checksum(&rendered)?)
     .fetch_optional(&state.pool)
     .await?;
     let delivery: String = sqlx::query_scalar(
@@ -1241,7 +1257,7 @@ pub async fn diagnostics(
         .bind(document.as_ref().and_then(|d| d["document_id"].as_str()))
         .fetch_all(&state.pool).await?;
     let mut relations = Vec::new();
-    let mut unsupported_relations = 0;
+    let mut unsupported_relations = 0usize;
     for relation in event["relations"]
         .as_array()
         .into_iter()
@@ -1258,6 +1274,7 @@ pub async fn diagnostics(
         json!({"schema_version":"soorin.receipt-diagnostics.v1","receipt_id":id,
         "source_id":source,"source_scope":{"tenant_id":event["tenant_id"],"source_system":event["source_system"],"source_instance":event["source_instance"]},
         "status":status,"delivery_state":delivery,"failure_code":failure,"document":document,"evidence_view":"current_document_version",
+        "readiness":current_readiness(document.as_ref(), &entities, &relations, unsupported_relations,&status),
         "entities":entities,"relations":relations,"unsupported_relation_count":unsupported_relations,
         "jobs":jobs,"job_limit":30,"relation_limit":512,
         "relations_truncated":event["relations"].as_array().is_some_and(|rows| rows.len()>512),
@@ -1386,6 +1403,22 @@ mod rendering_tests {
             .find(|row| row[2] == "has source record id")
             .unwrap();
         assert_eq!(metadata[1], "current");
+    }
+
+    #[test]
+    fn readiness_requires_current_graph_proof_independently_of_vectors() {
+        let entity = json!({"entity_id":"fixture","type_matches":true,"authority_linked":true});
+        let relation = json!({"binding":{"evidence_link_status":true}});
+        let mut doc = json!({"status":"ready","graph_status":"done","matches_receipt":true,"all_chunks_embedded":false});
+        let check = |doc: &Value, relations: &[Value]| super::current_readiness(Some(doc), std::slice::from_ref(&entity), relations, 0, "bound");
+        let ready = check(&doc, std::slice::from_ref(&relation));
+        assert_eq!(ready["typed_facts_ready"], true);
+        assert_eq!(ready["semantic_index_ready"], false);
+        assert_eq!(check(&doc, &[json!({"binding":{"evidence_link_status":false}})])["typed_facts_ready"], false);
+        doc["matches_receipt"] = json!(false);
+        let superseded = check(&doc, &[relation]);
+        assert_eq!(superseded["graph_extracted"], false);
+        assert_eq!(superseded["receipt_verified"], true);
     }
 
     #[test]

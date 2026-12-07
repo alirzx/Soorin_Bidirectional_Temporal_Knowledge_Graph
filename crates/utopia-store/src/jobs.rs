@@ -428,7 +428,13 @@ async fn claim_one(owner: &mut sqlx::PgConnection, embed_slots: i64) -> AppResul
                ) AND NOT EXISTS (
                  SELECT 1 FROM soorin_ingestion_leases l
                  WHERE l.source_id::text=jobs.payload->>'source_id' AND l.expires_at>=now())))
-             ORDER BY run_at, id
+               AND (kind <> 'materialize_inferences' OR NOT EXISTS (
+                 SELECT 1 FROM jobs active WHERE active.status='running'
+                   AND active.kind='materialize_inferences' AND active.payload->>'kb_id'=jobs.payload->>'kb_id'))
+               AND (kind <> 'materialize_inferences' OR
+                 (SELECT count(*) FROM jobs WHERE kind='materialize_inferences' AND status='running') < $1)
+             ORDER BY run_at + CASE WHEN kind IN ('soc_ingest','process_document','extract_document')
+                                   THEN interval '-30 seconds' ELSE interval '0' END, id
              FOR UPDATE SKIP LOCKED
              LIMIT 1
          )
@@ -803,6 +809,35 @@ mod tests {
             .execute(&mut *tx)
             .await?;
         assert_eq!(claim_one(&mut tx, 1).await?.unwrap().id, 4);
+        tx.rollback().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn periodic_backlog_reserves_capacity_and_does_not_run_a_kb_twice() -> anyhow::Result<()>
+    {
+        let Some(url) = crate::test_db::url() else {
+            return Ok(());
+        };
+        let pool = PgPool::connect(&url).await?;
+        let mut tx = pool.begin().await?;
+        sqlx::query("CREATE TEMP TABLE jobs (LIKE public.jobs INCLUDING DEFAULTS) ON COMMIT DROP")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "INSERT INTO jobs(id,kind,payload) VALUES
+            (1,'materialize_inferences',jsonb_build_object('kb_id','first')),
+            (2,'materialize_inferences',jsonb_build_object('kb_id','first')),
+            (3,'materialize_inferences',jsonb_build_object('kb_id','second')),
+            (4,'soc_ingest',jsonb_build_object('source_id','fixture'))",
+        )
+        .execute(&mut *tx)
+        .await?;
+        assert_eq!(claim_one(&mut tx, 1).await?.unwrap().id, 4);
+        assert_eq!(claim_one(&mut tx, 1).await?.unwrap().id, 1);
+        assert!(claim_one(&mut tx, 1).await?.is_none());
+        assert_eq!(claim_one(&mut tx, 2).await?.unwrap().id, 3);
+        assert!(claim_one(&mut tx, 2).await?.is_none());
         tx.rollback().await?;
         Ok(())
     }

@@ -278,10 +278,11 @@ async fn main() -> anyhow::Result<()> {
             match utopia_store::reasoning::due_for_inference(&infer_state.pool).await {
                 Ok(due) => {
                     for kb_id in due {
-                        if let Err(e) = utopia_store::jobs::enqueue(
+                        if let Err(e) = utopia_store::jobs::enqueue_unless_pending(
                             &infer_state.pool,
                             "materialize_inferences",
                             serde_json::json!({ "kb_id": kb_id }),
+                            std::time::Duration::ZERO,
                         )
                         .await
                         {

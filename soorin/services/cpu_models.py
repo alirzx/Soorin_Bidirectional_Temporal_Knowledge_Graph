@@ -51,6 +51,7 @@ class Engine:
         self.name = f"{self.model_id}@{self.revision}"
         self.cache = cache
         self.model = model
+        self.duplicate_inputs_avoided = 0
         self.calls = 0
         self.total_seconds = 0.0
         self.lock = threading.Lock()
@@ -103,19 +104,25 @@ class Engine:
             try:
                 if path == "/v1/embeddings" and self.role == "embedding":
                     rows = texts(body.get("input"))
-                    vectors = self.model.encode(rows, batch_size=4, normalize_embeddings=True, show_progress_bar=False).tolist()
-                    if len(vectors) != len(rows) or any(len(v) != 1024 or any(not math.isfinite(x) for x in v) or not any(v) for v in vectors):
+                    unique = list(dict.fromkeys(rows))
+                    vectors = self.model.encode(unique, batch_size=4, normalize_embeddings=True, show_progress_bar=False).tolist()
+                    if len(vectors) != len(unique) or any(len(v) != 1024 or any(not math.isfinite(x) for x in v) or not any(v) for v in vectors):
                         raise ValueError("model returned invalid embedding dimensions")
+                    by_text = dict(zip(unique, vectors))
+                    self.duplicate_inputs_avoided += len(rows) - len(unique)
                     return {"object": "list", "model": self.name, "data": [
-                        {"object": "embedding", "index": i, "embedding": v} for i, v in enumerate(vectors)
+                        {"object": "embedding", "index": i, "embedding": by_text[row]} for i, row in enumerate(rows)
                     ]}
                 if path == "/rerank" and self.role == "reranker":
                     query = texts(body.get("query"))[0]
                     rows = texts(body.get("texts"))
-                    scores = self.model.predict([(query, row) for row in rows], batch_size=4, show_progress_bar=False).tolist()
-                    if len(scores) != len(rows) or any(not math.isfinite(float(score)) for score in scores):
+                    unique = list(dict.fromkeys(rows))
+                    scores = self.model.predict([(query, row) for row in unique], batch_size=4, show_progress_bar=False).tolist()
+                    if len(scores) != len(unique) or any(not math.isfinite(float(score)) for score in scores):
                         raise ValueError("model returned invalid scores")
-                    return sorted([{"index": i, "score": float(score)} for i, score in enumerate(scores)], key=lambda row: (-row["score"], row["index"]))
+                    by_text = dict(zip(unique, scores))
+                    self.duplicate_inputs_avoided += len(rows) - len(unique)
+                    return sorted([{"index": i, "score": float(by_text[row])} for i, row in enumerate(rows)], key=lambda row: (-row["score"], row["index"]))
                 if path == "/ner" and self.role == "ner":
                     text = texts(body.get("text"))[0]
                     proposals = [dict(asdict(row), model_version=self.name) for row in self.model.extract(text)]
@@ -248,7 +255,8 @@ def serve(engine: Engine, host: str, port: int,
                     "device": "cpu", "dimension": 1024 if engine.role == "embedding" else None,
                     "max_batch": MAX_BATCH, "max_chars": MAX_CHARS, "max_bytes": MAX_BYTES,
                     "max_tokens": 512, "inference_concurrency": 1, "queue_capacity": gate.queue_capacity,
-                    "calls": engine.calls, "inference_seconds": engine.total_seconds, **gate.snapshot()})
+                    "duplicate_inputs_avoided": engine.duplicate_inputs_avoided,
+                    "queue_timeout_seconds": gate.wait_seconds, "calls": engine.calls, "inference_seconds": engine.total_seconds, **gate.snapshot()})
             else:
                 self.respond(404, {"error": "not_found"})
 
