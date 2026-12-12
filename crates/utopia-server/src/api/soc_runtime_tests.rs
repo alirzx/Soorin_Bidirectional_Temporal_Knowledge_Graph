@@ -956,6 +956,51 @@ async fn receipt_replay_materialization_binding_and_tenant_isolation() -> anyhow
     let (_, pat) =
         utopia_store::tokens::issue(&pool, user, "SOC MCP fixture", "read", Some(&[kb]), None)
             .await?;
+    let readiness_path = format!("/api/v1/kbs/{kb}/knowledge/readiness");
+    let probe = json!({"tenant_id":"tenant-blue","source_system":"splunk","source_instance":"splunk-e2e",
+        "source_id":source,"alert_id":alert_row_id,"receipt_id":receipt_id});
+    let (code, ready) = call(app.clone(), readiness_path.clone(), &pat, probe.clone()).await?;
+    assert_eq!(code, 200, "{ready}");
+    assert_eq!(ready["status"], "ready", "{ready}");
+    assert_eq!(ready["root_id"], *entity);
+    assert!(ready["document_version"].as_i64().unwrap() > 0 && ready.get("payload").is_none());
+    for name in [
+        "source_id",
+        "receipt_id",
+        "tenant_id",
+        "alert_id",
+        "source_instance",
+    ] {
+        let mut wrong = probe.clone();
+        wrong[name] = json!(Uuid::new_v4());
+        assert_eq!(
+            call(app.clone(), readiness_path.clone(), &pat, wrong)
+                .await?
+                .0,
+            404
+        );
+    }
+    let (_, limited) =
+        utopia_store::tokens::issue(&pool, user, "limited", "receipt_status", Some(&[kb]), None)
+            .await?;
+    assert_eq!(
+        call(app.clone(), readiness_path.clone(), &limited, probe.clone())
+            .await?
+            .0,
+        403
+    );
+    sqlx::query("UPDATE documents SET graph_status='queued' WHERE id=$1")
+        .bind(document)
+        .execute(&pool)
+        .await?;
+    let (_, stale) = call(app.clone(), readiness_path, &pat, probe).await?;
+    assert_eq!(stale["status"], "incomplete");
+    assert_eq!(stale["graph_ready"], false);
+    assert!(stale["root_id"].is_null());
+    sqlx::query("UPDATE documents SET graph_status='done' WHERE id=$1")
+        .bind(document)
+        .execute(&pool)
+        .await?;
     let rpc_path = format!("/api/v1/kbs/{kb}/mcp");
     for tool in ["neighbors", "timeline"] {
         let (code, response) = call(

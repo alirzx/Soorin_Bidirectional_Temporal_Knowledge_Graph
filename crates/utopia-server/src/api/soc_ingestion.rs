@@ -1070,6 +1070,88 @@ pub async fn receipts(
 }
 
 /// Payload-free polling. No entity, relation, or evidence traversal.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadinessQuery {
+    tenant_id: String,
+    source_id: Uuid,
+    receipt_id: Uuid,
+    source_system: String,
+    source_instance: String,
+    alert_id: String,
+}
+
+/// Current observations only. A receipt-status PAT cannot resolve graph identities.
+pub async fn readiness(
+    State(state): State<AppState>,
+    reader: super::documents_routes::DocumentReader,
+    Path(kb): Path<Uuid>,
+    Json(q): Json<ReadinessQuery>,
+) -> ApiResult<Json<Value>> {
+    super::documents_routes::require_reader_kb(&state, &reader, kb).await?;
+    let (event, status, delivery): (Value, String, String) = sqlx::query_as(
+        "SELECT r.payload,r.status,v.delivery_state FROM soorin_ingestion_receipts r
+         JOIN soorin_receipt_delivery v USING(kb_id,id)
+         WHERE r.kb_id=$1 AND r.source_id=$2 AND r.id=$3 AND r.acceptance_run IS NULL",
+    )
+    .bind(kb)
+    .bind(q.source_id)
+    .bind(q.receipt_id)
+    .fetch_optional(&state.pool)
+    .await?
+    .ok_or(AppError::NotFound)?;
+    if event["tenant_id"] != q.tenant_id
+        || event["source_system"] != q.source_system
+        || event["source_instance"] != q.source_instance
+        || event["source_record_id"] != q.alert_id
+        || event["event_type"] != "security_alert"
+    {
+        return Err(AppError::NotFound.into());
+    }
+    let query = serde_json::from_value(
+        json!({"tenant_id":q.tenant_id,"source_system":q.source_system,
+        "source_instance":q.source_instance,"entity_type":"SecurityAlert",
+        "authority_name":"soc_alert_row_id","source_identifier":q.alert_id}),
+    )
+    .map_err(|_| AppError::NotFound)?;
+    let Json(identity) =
+        super::soc_knowledge::resolve(State(state.clone()), reader, Path(kb), Json(query)).await?;
+    let rendered = render(&event)?;
+    let external = format!("statements:{}", field(&rendered, "external_id")?);
+    let doc: Option<(bool, bool)> = sqlx::query_as(
+        "SELECT d.sha256=$4,(SELECT count(*)>0 AND count(embedding)=count(*) FROM chunks
+         WHERE document_id=d.id AND superseded_at IS NULL) FROM documents d
+         WHERE kb_id=$1 AND source_id=$2 AND external_key=$3 AND deleted_at IS NULL",
+    )
+    .bind(kb)
+    .bind(q.source_id)
+    .bind(external)
+    .bind(rendered_checksum(&rendered)?)
+    .fetch_optional(&state.pool)
+    .await?;
+    let version = current_bound_version(&state.pool, q.source_id, q.receipt_id, &event).await?;
+    let root = &identity["candidates"][0]["entity_id"];
+    let reason = match delivery.as_str() {
+        "terminal_failure" | "quarantined" => "quarantined",
+        "failed_recoverable" | "retryable_failure" => "recoverable",
+        _ if identity["status"] == "ambiguous" => "ambiguous",
+        _ if status != "bound" => "pending",
+        _ if doc.is_none_or(|(matches, _)| !matches) => "superseded",
+        _ if version.is_none() || identity["status"] != "resolved" || !root.is_string() => {
+            "incomplete"
+        }
+        _ => "ready",
+    };
+    Ok(Json(
+        json!({"schema_version":"soorin.alert-readiness.v1","knowledge_base_id":kb,
+        "tenant_id":q.tenant_id,"source_id":q.source_id,"receipt_id":q.receipt_id,
+        "status":reason,"document_version":version,"graph_ready":reason=="ready",
+        "root_id":if reason=="ready"{root.clone()}else{Value::Null},
+        "semantic_index_ready":doc==Some((true,true)), "typed_facts_ready":null,
+        "observed_at":chrono::Utc::now()}),
+    ))
+}
+
 pub async fn status(
     State(state): State<AppState>,
     reader: super::documents_routes::DocumentReader,

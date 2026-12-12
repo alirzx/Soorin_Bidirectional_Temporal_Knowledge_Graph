@@ -425,3 +425,14 @@ with two background and four heavy slots took 284.760 ms before and 1.220 ms
 after a trial index. The transaction was rolled back. This is a plan comparison
 under load. It does not predict production throughput. Verify with EXPLAIN
 on representative disposable data and monitor queue age per kind.
+
+### Coordinated investigation preflight
+
+POST /api/v1/kbs/{kb}/knowledge/readiness with the existing graph reader.
+Supply tenant_id, source_system, source_instance, source_id, receipt_id and
+alert_id from one binding. The response soorin.alert-readiness.v1 reports
+current SecurityAlert authority, verified document version and observation
+time. Only ready permits use of root_id. Typed coverage is unknown and vector
+coverage optional. This is a sequence of live observations, without a shared
+snapshot. Recheck before analysis. Receipt-only tokens remain status-only.
+Deploy the API before enabling the SOC gate. No migration or extra token scope.
