@@ -117,7 +117,7 @@ run status
 
 Preflight checks the project inventory and volume names. After validating images,
 up creates both new volumes and invokes Compose with builds and pulls disabled.
-The init hook provisions utopia_app. Schema version 112 includes migration 10011.
+The init hook provisions utopia_app. Schema version 113 includes migrations 10011 and 10012.
 Register the first administrator through the private HTTPS origin or direct HTTP
 bound to loopback. In Admin → Deployment, close registration and confirm a second
 unauthenticated registration is refused. The database registration setting takes
@@ -386,7 +386,7 @@ key. Neither event authorizes a successful binding. The worker must still
 verify every identity, typed relation, evidence link and current document
 checksum. Independent alignment and vector progress retain bounded polling.
 Notifications are transaction-scoped hints. Retry budgets and claim fencing
-remain authoritative. Roll back by retaining schema 112 and disabling intake
+remain authoritative. Roll back by retaining schema 113 and disabling intake
 while checking backup compatibility. Do not downgrade a backup manifest.
 
 Native synthetic testing exercised graph completion, a concurrent notification
@@ -414,3 +414,14 @@ when retrying. In a disposable 2 CPU debug build the earlier 8/8 configuration
 returned two acquisition timeouts on 500 synthetic admissions. Both recovered
 using the original journal. This observation does not identify any historical
 production failures.
+
+### Claim capacity and migration 10012
+
+Apply in a paused writer window. The partial index on running job kinds
+requires a scan of jobs at creation and can block writers. Keep it on rollback.
+A synthetic PG16 queue with about 5900 jobs showed sequential scans for the
+capacity counts and a high-cost JIT plan. In one transaction the claim selector
+with two background and four heavy slots took 284.760 ms before and 1.220 ms
+after a trial index. The transaction was rolled back. This is a plan comparison
+under load. It does not predict production throughput. Verify with EXPLAIN
+on representative disposable data and monitor queue age per kind.
