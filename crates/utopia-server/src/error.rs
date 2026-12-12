@@ -55,6 +55,14 @@ impl IntoResponse for ApiErr {
             }
             AppError::Conflict(m) => (StatusCode::CONFLICT, m.clone()),
             AppError::Validation(m) => (StatusCode::UNPROCESSABLE_ENTITY, m.clone()),
+            AppError::Db(sqlx::Error::PoolTimedOut) => {
+                tracing::warn!("database pool acquisition timed out");
+                code = Some("database_pool_timeout");
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Database temporarily unavailable".into(),
+                )
+            }
             AppError::Db(e) => {
                 tracing::error!(error = %e, "database error");
                 (
@@ -102,6 +110,11 @@ mod tests {
                 },
                 409,
                 Some("another_conflict"),
+            ),
+            (
+                AppError::Db(sqlx::Error::PoolTimedOut),
+                503,
+                Some("database_pool_timeout"),
             ),
             (AppError::Conflict("legacy".into()), 409, None),
             (AppError::Unauthorized, 401, None),

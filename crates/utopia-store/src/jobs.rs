@@ -5,6 +5,7 @@
 //! 目标数经 AtomicUsize 热读——系统设置里改并发即时生效，无需重启。
 
 use chrono::{DateTime, Utc};
+use futures_util::FutureExt;
 use sqlx::{postgres::PgListener, FromRow, PgPool, Postgres, Row, Transaction};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -28,6 +29,7 @@ pub struct Job {
 fn delivery_payload(mut payload: serde_json::Value) -> serde_json::Value {
     if let Some(fields) = payload.as_object_mut() {
         fields.remove("deferred_since");
+        fields.remove("deferred_wait_secs");
     }
     payload
 }
@@ -74,7 +76,7 @@ pub async fn enqueue_unless_pending(
          SELECT $1, $2, now() + make_interval(secs => $3)
           WHERE NOT EXISTS (SELECT 1 FROM jobs
                              WHERE kind = $1 AND (payload = $2 OR
-                                   (payload ? 'deferred_since' AND payload - 'deferred_since' = $2))
+                                   (payload ? 'deferred_since' AND payload - ARRAY['deferred_since','deferred_wait_secs'] = $2))
                                AND status IN ('queued', 'running'))
          RETURNING id",
     )
@@ -133,7 +135,7 @@ pub async fn enqueue_unless_queued_tx(
             SELECT 1 FROM jobs WHERE kind = $1 AND status = 'queued' AND
               CASE WHEN kind = 'soc_reembed_document' THEN
                 payload->>'document_id' = ($2::jsonb)->>'document_id'
-              ELSE payload = $2 OR (payload ? 'deferred_since' AND payload - 'deferred_since' = $2)
+              ELSE payload = $2 OR (payload ? 'deferred_since' AND payload - ARRAY['deferred_since','deferred_wait_secs'] = $2)
               END)
          RETURNING id",
     )
@@ -162,7 +164,7 @@ pub async fn enqueue_unless_queued_after(
         "INSERT INTO jobs (kind, payload, run_at)
          SELECT $1, $2, now() + make_interval(secs => $3)
           WHERE NOT EXISTS (SELECT 1 FROM jobs WHERE kind = $1 AND (payload = $2 OR
-                                   (payload ? 'deferred_since' AND payload - 'deferred_since' = $2)) AND status = 'queued')
+                                   (payload ? 'deferred_since' AND payload - ARRAY['deferred_since','deferred_wait_secs'] = $2)) AND status = 'queued')
          RETURNING id",
     )
     .bind(kind)
@@ -343,7 +345,7 @@ pub async fn requeue_with_policy(
         "UPDATE jobs j
             SET status = 'queued', attempts = 0, run_at = now(), updated_at = now(),
                 failure_class = NULL, last_error = NULL,
-                payload = CASE WHEN jsonb_typeof(payload)='object' THEN payload - 'deferred_since' ELSE payload END
+                payload = CASE WHEN jsonb_typeof(payload)='object' THEN payload - ARRAY['deferred_since','deferred_wait_secs'] ELSE payload END
           WHERE j.status = 'failed' AND j.kind <> 'hydrate_rss_entry'
             AND ($4 OR j.failure_class IS DISTINCT FROM 'terminal')
             AND ($1::text IS NULL OR j.kind = $1)
@@ -406,7 +408,11 @@ pub async fn status_in_kb(pool: &PgPool, kb_id: Uuid, id: i64) -> AppResult<Opti
 }
 
 /// 认领一个到期任务；没有则返回 None。
-async fn claim_one(owner: &mut sqlx::PgConnection, embed_slots: i64) -> AppResult<Option<Job>> {
+async fn claim_one(
+    owner: &mut sqlx::PgConnection,
+    background_slots: i64,
+    heavy_slots: i64,
+) -> AppResult<Option<Job>> {
     let row = sqlx::query(
         "UPDATE jobs SET status = 'running', locked_at = now(),
                 document_version = CASE WHEN kind IN ('process_document','extract_document') AND
@@ -417,25 +423,35 @@ async fn claim_one(owner: &mut sqlx::PgConnection, embed_slots: i64) -> AppResul
          WHERE id = (
              SELECT id FROM jobs
              WHERE status = 'queued' AND run_at <= now()
+               AND (kind NOT IN ('soc_reembed_document','materialize_inferences') OR
+                 (SELECT count(*) FROM jobs WHERE status='running'
+                   AND kind IN ('soc_reembed_document','materialize_inferences')) < $1)
+               AND (kind NOT IN ('soc_reembed_document','materialize_inferences','extract_document') OR
+                 (SELECT count(*) FROM jobs WHERE status='running'
+                   AND kind IN ('soc_reembed_document','materialize_inferences','extract_document')) < $2)
                AND (kind <> 'soc_reembed_document' OR
-                 ((SELECT count(*) FROM jobs WHERE kind='soc_reembed_document' AND status='running') < $1
-                  AND NOT EXISTS (SELECT 1 FROM jobs active
+                 NOT EXISTS (SELECT 1 FROM jobs active
                     WHERE active.kind='soc_reembed_document' AND active.status='running'
-                      AND active.payload->>'document_id'=jobs.payload->>'document_id')))
+                      AND active.payload->>'document_id'=jobs.payload->>'document_id'))
                AND (kind <> 'soc_ingest' OR (NOT EXISTS (
                  SELECT 1 FROM jobs active WHERE active.status='running' AND active.kind='soc_ingest'
                    AND active.payload->>'source_id'=jobs.payload->>'source_id'
                ) AND NOT EXISTS (
                  SELECT 1 FROM soorin_ingestion_leases l
                  WHERE l.source_id::text=jobs.payload->>'source_id' AND l.expires_at>=now())))
-             ORDER BY run_at, id
+               AND (kind <> 'materialize_inferences' OR NOT EXISTS (
+                 SELECT 1 FROM jobs active WHERE active.status='running'
+                   AND active.kind='materialize_inferences' AND active.payload->>'kb_id'=jobs.payload->>'kb_id'))
+             ORDER BY run_at + CASE WHEN kind IN ('soc_ingest','process_document','extract_document')
+                                   THEN interval '-30 seconds' ELSE interval '0' END, id
              FOR UPDATE SKIP LOCKED
              LIMIT 1
          )
          RETURNING id, kind, payload, attempts, max_attempts, locked_at,
            (GREATEST(0, EXTRACT(EPOCH FROM (locked_at - run_at))) * 1000)::bigint AS delay_ms",
     )
-    .bind(embed_slots)
+    .bind(background_slots)
+    .bind(heavy_slots)
     .fetch_optional(owner)
     .await?;
     let Some(row) = row else { return Ok(None) };
@@ -473,6 +489,8 @@ fn retry_delay(attempts: i32, max_attempts: i32, terminal: bool) -> Option<i64> 
 /// 一条任务最多连续等多久（见 `mark_failed`）。一小时够一个大本体在远端嵌入模型上
 /// 补齐；过了还没好，多半是补齐任务自己在失败，该让这条抽取按失败处理、被人看见
 pub const DEFER_WINDOW_SECS: i64 = 60 * 60;
+// A separate wall-clock ceiling bounds indefinitely starved dependencies.
+const DEFER_MAX_AGE_SECS: i64 = 24 * 60 * 60;
 
 fn deferred_retry_secs(retry_in: std::time::Duration) -> i64 {
     // 截断到秒：底层 `run_at` 是 timestamptz，亚秒精度存不住，而几十毫秒也不值得
@@ -553,25 +571,32 @@ async fn persist_outcome(
     };
 
     if let Some(secs) = deferred_secs {
-        // Deferred 退回认领消耗的次数；等待窗口耗尽后才走普通失败预算。
-        // 等待窗口和下次运行时刻固定在 handler 完成时，不随写回重试滑动。
+        // Charge only the requested dependency retry delay, not time spent
+        // overdue in the scheduler. Legacy rows start with zero charged wait
+        // but retain their original first-deferred timestamp and age ceiling.
+        // Both limits survive restarts and fenced acknowledgement retries.
         let res = sqlx::query(
             "UPDATE jobs SET status = 'queued', failure_class = 'deferred', last_error = $2,
                     attempts = GREATEST(0, attempts - 1),
-                    run_at = $4::timestamptz + make_interval(secs => $5::float8),
-                    payload = payload || jsonb_build_object('deferred_since',
-                        COALESCE(payload->>'deferred_since', $4::timestamptz::text)),
+                    run_at = $4::timestamptz + make_interval(secs =>
+                        LEAST($5, $6 - COALESCE((payload->>'deferred_wait_secs')::bigint, 0))::float8),
+                    payload = payload || jsonb_build_object(
+                        'deferred_since', COALESCE(payload->>'deferred_since', $4::timestamptz::text),
+                        'deferred_wait_secs', LEAST($6,
+                            COALESCE((payload->>'deferred_wait_secs')::bigint, 0) + LEAST($5, $6))),
                     updated_at = now()
              WHERE id = $1 AND status = 'running' AND locked_at = $3
+               AND COALESCE((payload->>'deferred_wait_secs')::bigint, 0) < $6
                AND COALESCE((payload->>'deferred_since')::timestamptz, $4)
-                   > $4 - make_interval(secs => $6::float8)",
+                   > $4 - make_interval(secs => $7::float8)",
         )
         .bind(job.id)
         .bind(error)
         .bind(job.locked_at)
         .bind(completed_at)
-        .bind(*secs as f64)
-        .bind(DEFER_WINDOW_SECS as f64)
+        .bind(*secs)
+        .bind(DEFER_WINDOW_SECS)
+        .bind(DEFER_MAX_AGE_SECS as f64)
         .execute(pool)
         .await?;
         if res.rows_affected() > 0 {
@@ -582,6 +607,13 @@ async fn persist_outcome(
         // 0 行也可能是旧领取；普通失败分支保留相同保护，不能覆盖新执行。
     }
 
+    // Exhausted deferrals are ordinary recoverable failures, not active waits.
+    // Keep the existing public failure-class enum compatible.
+    let class = if deferred_secs.is_some() {
+        "unknown"
+    } else {
+        *class
+    };
     let status = if backoff_secs.is_some() {
         "queued"
     } else {
@@ -600,10 +632,13 @@ async fn persist_outcome(
     .bind(error)
     .bind(backoff_secs.map(|secs| secs as f64))
     .bind(completed_at)
-    .bind(*class)
+    .bind(class)
     .execute(pool)
     .await?;
     if res.rows_affected() > 0 {
+        if deferred_secs.is_some() {
+            tracing::warn!(job_id=job.id, job_kind=%job.kind, "job.dependency_wait_exhausted");
+        }
         if let Some(delay) = backoff_secs {
             tracing::debug!(job_id=job.id, job_kind=%job.kind, attempt=job.attempts,
                 failure_class=class, retry_delay_seconds=*delay, fenced=true, "job.retry_scheduled");
@@ -684,6 +719,13 @@ pub async fn worker_owner(pool: &PgPool) -> anyhow::Result<sqlx::PgConnection> {
     Ok(conn)
 }
 
+/// Keep headroom for the HTTP admission and receipt readers. The worker
+/// owner and LISTEN connection are separate. A handler can still borrow
+/// multiple connections, so this bounds dispatch, not every SQL operation.
+pub fn effective_concurrency(requested: usize, connections: u32) -> usize {
+    requested.min(connections.saturating_sub(2).max(1) as usize)
+}
+
 pub async fn run_worker<F, Fut>(
     pool: PgPool,
     mut owner: sqlx::PgConnection,
@@ -706,16 +748,22 @@ where
     tracing::info!(recovered, "queue ownership acquired");
     tracing::debug!(recovered, "job.recovered");
     let finished = Arc::new(tokio::sync::Notify::new());
+    // Drop aborts all in-flight handlers when this queue owner exits.
+    let mut claims = tokio::task::JoinSet::new();
     tracing::info!(
         concurrency = concurrency.load(Ordering::Relaxed),
         "jobs worker 已启动"
     );
     let mut listener = listen_for_jobs(&pool).await;
     loop {
+        while claims.try_join_next().is_some() {}
         if pool.is_closed() {
             return Ok(());
         }
-        let cap = concurrency.load(Ordering::Acquire);
+        let cap = effective_concurrency(
+            concurrency.load(Ordering::Acquire),
+            pool.options().get_max_connections(),
+        );
         if cap == 0 && running.load(Ordering::Acquire) == 0 {
             return Ok(());
         }
@@ -723,10 +771,16 @@ where
             tokio::select! { _ = finished.notified() => {}, _ = tokio::time::sleep(IDLE_POLL) => { sqlx::query("SELECT 1").execute(&mut owner).await?; } }
             continue;
         }
-        match claim_one(&mut owner, cap.saturating_sub(1).clamp(1, 2) as i64).await? {
+        // Optional enrichment shares one allowance. Extraction joins the
+        // heavier admission class so at least one slot remains available for
+        // other jobs when concurrency exceeds one. A single-slot worker can
+        // still drain every class.
+        let heavy_slots = cap.saturating_sub(1).max(1);
+        let background_slots = heavy_slots.min(2);
+        match claim_one(&mut owner, background_slots as i64, heavy_slots as i64).await? {
             Some(job) => {
                 running.fetch_add(1, Ordering::Relaxed);
-                tokio::spawn(execute_claim(
+                claims.spawn(execute_claim(
                     pool.clone(),
                     job,
                     handler.clone(),
@@ -754,7 +808,10 @@ async fn execute_claim<F, Fut>(
     Fut: std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
 {
     let claimed = job.clone();
-    let outcome = match tokio::spawn(async move { handler(claimed).await }).await {
+    let outcome = match std::panic::AssertUnwindSafe(async move { handler(claimed).await })
+        .catch_unwind()
+        .await
+    {
         Ok(Ok(())) => JobOutcome::Done,
         Ok(Err(error)) => JobOutcome::failed(&job, &error),
         Err(_) => JobOutcome::failed(&job, &anyhow::anyhow!("worker_handler_interrupted")),
@@ -773,7 +830,7 @@ mod writeback_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::{claim_one, deferred_retry_secs, retry_delay, PgPool};
+    use super::{claim_one, deferred_retry_secs, effective_concurrency, retry_delay, PgPool};
     use std::time::Duration;
 
     #[tokio::test]
@@ -791,20 +848,89 @@ mod tests {
                      (3,'materialize_typed','{}'),
                      (4,'soc_reembed_document',jsonb_build_object('document_id','one'))")
             .execute(&mut *tx).await?;
-        assert_eq!(claim_one(&mut tx, 1).await?.unwrap().id, 1);
-        assert_eq!(claim_one(&mut tx, 1).await?.unwrap().id, 3);
-        assert!(claim_one(&mut tx, 1).await?.is_none());
-        assert_eq!(claim_one(&mut tx, 2).await?.unwrap().id, 2);
+        assert_eq!(claim_one(&mut tx, 1, 8).await?.unwrap().id, 1);
+        assert_eq!(claim_one(&mut tx, 1, 8).await?.unwrap().id, 3);
+        assert!(claim_one(&mut tx, 1, 8).await?.is_none());
+        assert_eq!(claim_one(&mut tx, 2, 8).await?.unwrap().id, 2);
         sqlx::query("UPDATE jobs SET status='done' WHERE id=2")
             .execute(&mut *tx)
             .await?;
-        assert!(claim_one(&mut tx, 2).await?.is_none());
+        assert!(claim_one(&mut tx, 2, 8).await?.is_none());
         sqlx::query("UPDATE jobs SET status='done' WHERE id=1")
             .execute(&mut *tx)
             .await?;
-        assert_eq!(claim_one(&mut tx, 1).await?.unwrap().id, 4);
+        assert_eq!(claim_one(&mut tx, 1, 8).await?.unwrap().id, 4);
         tx.rollback().await?;
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn periodic_backlog_reserves_capacity_and_does_not_run_a_kb_twice() -> anyhow::Result<()>
+    {
+        let Some(url) = crate::test_db::url() else {
+            return Ok(());
+        };
+        let pool = PgPool::connect(&url).await?;
+        let mut tx = pool.begin().await?;
+        sqlx::query("CREATE TEMP TABLE jobs (LIKE public.jobs INCLUDING DEFAULTS) ON COMMIT DROP")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "INSERT INTO jobs(id,kind,payload) VALUES
+            (1,'materialize_inferences',jsonb_build_object('kb_id','first')),
+            (2,'materialize_inferences',jsonb_build_object('kb_id','first')),
+            (3,'materialize_inferences',jsonb_build_object('kb_id','second')),
+            (4,'soc_ingest',jsonb_build_object('source_id','fixture'))",
+        )
+        .execute(&mut *tx)
+        .await?;
+        assert_eq!(claim_one(&mut tx, 1, 8).await?.unwrap().id, 4);
+        assert_eq!(claim_one(&mut tx, 1, 8).await?.unwrap().id, 1);
+        assert!(claim_one(&mut tx, 1, 8).await?.is_none());
+        assert_eq!(claim_one(&mut tx, 2, 8).await?.unwrap().id, 3);
+        assert!(claim_one(&mut tx, 2, 8).await?.is_none());
+        tx.rollback().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mixed_background_and_extraction_share_capacity() -> anyhow::Result<()> {
+        let Some(url) = crate::test_db::url() else {
+            return Ok(());
+        };
+        let pool = PgPool::connect(&url).await?;
+        let mut tx = pool.begin().await?;
+        sqlx::query("CREATE TEMP TABLE jobs (LIKE public.jobs INCLUDING DEFAULTS) ON COMMIT DROP")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "INSERT INTO jobs(id,kind,payload,run_at) VALUES
+            (1,'materialize_inferences','{}',now()-interval '10 minutes'),
+            (2,'soc_reembed_document',jsonb_build_object('document_id','one'),now()-interval '9 minutes'),
+            (3,'extract_document','{}',now()-interval '8 minutes'),
+            (4,'extract_document','{}',now()-interval '7 minutes'),
+            (5,'materialize_typed','{}',now())",
+        )
+        .execute(&mut *tx)
+        .await?;
+        assert_eq!(claim_one(&mut tx, 1, 2).await?.unwrap().id, 1);
+        assert_eq!(claim_one(&mut tx, 1, 2).await?.unwrap().id, 3);
+        assert_eq!(claim_one(&mut tx, 1, 2).await?.unwrap().id, 5);
+        assert!(claim_one(&mut tx, 1, 2).await?.is_none());
+        sqlx::query("UPDATE jobs SET status='done' WHERE id=1")
+            .execute(&mut *tx)
+            .await?;
+        assert_eq!(claim_one(&mut tx, 1, 2).await?.unwrap().id, 2);
+        tx.rollback().await?;
+        Ok(())
+    }
+
+    #[test]
+    fn small_pools_bound_dispatch_and_keep_shutdown() {
+        assert_eq!(effective_concurrency(8, 8), 6);
+        assert_eq!(effective_concurrency(8, 16), 8);
+        assert_eq!(effective_concurrency(1, 2), 1);
+        assert_eq!(effective_concurrency(0, 8), 0);
     }
 
     #[test]

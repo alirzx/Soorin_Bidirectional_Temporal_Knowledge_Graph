@@ -117,7 +117,7 @@ run status
 
 Preflight checks the project inventory and volume names. After validating images,
 up creates both new volumes and invokes Compose with builds and pulls disabled.
-The init hook provisions utopia_app. Schema version 110 includes migration 10009.
+The init hook provisions utopia_app. Schema version 113 includes migrations 10011 and 10012.
 Register the first administrator through the private HTTPS origin or direct HTTP
 bound to loopback. In Admin → Deployment, close registration and confirm a second
 unauthenticated registration is refused. The database registration setting takes
@@ -363,3 +363,65 @@ private networks. DLP continues using its separate HTTPS path.
 The application image runs `python3 -S -m soorin.ops.normalizer_smoke` after switching to UID 65532. Repeat this command inside the selected application image before enabling deliveries. It exercises three synthetic profiles through stdin and stdout without a database or model. The authenticated Preview adds the native validation of identity, schema and checksum. Qualify that separately before Ingest or recovery.
 
 Invalid records and unsupported profiles return 422. Busy and timeout retain their 409 markers. Subprocess and canonical validation failures return 503 with a stable diagnostic code and correlation UUID. Operator logs contain category and correlation only. A historical generic HTTP 500 does not establish which stage failed. No production exception or receipt count was reverified in the source audit.
+
+### Periodic inference freshness
+
+Migration 10010 preserves the old scheduling timestamp as `last_inference_attempt_at`. The public `last_inference_at` begins recording successful scheduled materialization after the upgrade. Disabling inference prevents queued jobs from starting another pass. The configured interval still governs regular refresh and failure cooldown.
+
+Each committed asserted-fact statement advances a KB-local generation. A successful pass acknowledges the generation captured before reading facts. A fact committed during a pass keeps the KB eligible for follow-up. Derived output lives in a separate table and does not advance input generation. Manual materialization keeps its existing execution path. Changes to rule definitions, ontology and time-dependent data continue to receive the periodic refresh.
+
+Replace scheduler workers together when installing migration 10010. Older workers interpret `last_inference_at` as an attempt timestamp. Confirm migration parity, generation convergence and attempt cooldown before enabling the new schedule against preserved production data.
+
+Exact admitted receipt replay preserves its current status, job and update time. An abandoned nonterminal receipt can still receive a job when the recorded job is missing. Terminal repair remains an explicit operator action. The receiver continues to scope identity by source and knowledge base. Use the existing `replayed` flag and receipt status to distinguish replay from completion.
+
+The job supervisor now owns the handler futures it dispatches. If the queue owner exits, its handlers are cancelled rather than detached. The next owner recovers the still-running rows and the existing writeback fence rejects the previous claim. Graceful shutdown still drains in-flight work. Committed effects before cancellation must remain idempotent.
+
+### Receipt wake-up and migration 10011
+
+Apply with the migration owner before deploying the new service. The new
+column on jobs records completion during a running claim. A matching submitted
+document reaching ready and graph done releases its deferred job. A terminal
+receipt transition releases the oldest waiting successor in its KB and source
+key. Neither event authorizes a successful binding. The worker must still
+verify every identity, typed relation, evidence link and current document
+checksum. Independent alignment and vector progress retain bounded polling.
+Notifications are transaction-scoped hints. Retry budgets and claim fencing
+remain authoritative. Roll back by retaining schema 113 and disabling intake
+while checking backup compatibility. Do not downgrade a backup manifest.
+
+Native synthetic testing exercised graph completion, a concurrent notification
+before defer, wrong-receipt rejection, replay and over-limit event rejection.
+The admission limits are 128 entities and 512 relations. Diagnostic truncation
+must never be used for binding proof.
+
+Operator receipt lookup is read-only. For an exact checksum under the
+authenticated source, preview includes the checksum and a nullable
+current_bound_document_version. A positive version requires a bound
+non-acceptance receipt and a live, ready, graph-complete document with the
+same rendered checksum. A missing version cannot authorize reopening a
+materialization quarantine. Different checksums or IDs require separate review.
+
+### Database capacity
+
+The admin deployment response reports effective_worker_concurrency. The
+scheduler limits the requested worker count to the larger of one and
+UTOPIA_DB_MAX_CONNECTIONS minus two. A shutdown request still drains to zero.
+With eight connections and eight requested workers this dispatches six.
+With sixteen and eight it dispatches eight. Some handlers borrow multiple
+connections. Monitor acquisition delay and database waits. An exhausted
+pool now returns HTTP 503 with database_pool_timeout. Preserve idempotency
+when retrying. In a disposable 2 CPU debug build the earlier 8/8 configuration
+returned two acquisition timeouts on 500 synthetic admissions. Both recovered
+using the original journal. This observation does not identify any historical
+production failures.
+
+### Claim capacity and migration 10012
+
+Apply in a paused writer window. The partial index on running job kinds
+requires a scan of jobs at creation and can block writers. Keep it on rollback.
+A synthetic PG16 queue with about 5900 jobs showed sequential scans for the
+capacity counts and a high-cost JIT plan. In one transaction the claim selector
+with two background and four heavy slots took 284.760 ms before and 1.220 ms
+after a trial index. The transaction was rolled back. This is a plan comparison
+under load. It does not predict production throughput. Verify with EXPLAIN
+on representative disposable data and monitor queue age per kind.

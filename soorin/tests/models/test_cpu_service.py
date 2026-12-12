@@ -78,6 +78,44 @@ class CpuServiceTests(unittest.TestCase):
         self.assertEqual(engine.calls, 1)
         self.assertIn("@953dc", engine.name)
 
+    def test_duplicate_inputs_keep_public_indexes_and_never_cross_requests(self):
+        class Vectors:
+            def encode(self, rows, **kwargs):
+                self.rows = rows
+                return self
+
+            def tolist(self):
+                return [[float(index + 1)] * 1024 for index in range(len(self.rows))]
+
+        embed = Engine("embedding", "/missing", model=Vectors())
+        params = {"input": ["test A", "test B", "test A"]}
+        for _ in range(2):
+            data = embed.infer("/v1/embeddings", params)["data"]
+            self.assertEqual(embed.model.rows, ["test A", "test B"])
+            self.assertEqual([(r["index"], r["embedding"][0]) for r in data], [(0, 1), (1, 2), (2, 1)])
+        self.assertEqual(embed.duplicate_inputs_avoided, 2)
+        rank = Engine("reranker", "/missing", model=Scores())
+        result = rank.infer("/rerank", {"query": "q", "texts": params["input"]})
+        self.assertEqual(rank.model.pairs, [("q", "test A"), ("q", "test B")])
+        self.assertEqual([r["index"] for r in result], [1, 0, 2])
+
+    def test_model_counters_distinguish_requests_items_and_failures(self):
+        engine = Engine("reranker", "/missing", model=Scores())
+        params = {"query": "q", "texts": ["one", "two", "one"]}
+        engine.infer("/rerank", params)
+        with patch.object(engine.model, "predict", side_effect=RuntimeError("synthetic")):
+            with self.assertRaises(RuntimeError):
+                engine.infer("/rerank", params)
+        with self.assertRaises(ValueError):
+            engine.infer("/rerank", {"query": "q", "texts": []})
+        stats = engine.snapshot()
+        self.assertEqual(stats["calls"], 2)
+        self.assertEqual(stats["failed_calls"], 1)
+        self.assertEqual(stats["input_items"], 6)
+        self.assertEqual(stats["model_input_items"], 4)
+        self.assertEqual(stats["duplicate_inputs_avoided"], 2)
+        self.assertGreaterEqual(stats["inference_seconds"], 0)
+
     def test_batch_and_model_confusion_rejected_without_loading_weights(self):
         for value in ([], ["x"] * 17, [""], ["x" * 16001]):
             with self.assertRaises(ValueError):

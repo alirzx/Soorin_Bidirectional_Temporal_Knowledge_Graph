@@ -59,6 +59,81 @@ struct Score {
     score: f64,
 }
 
+/// Build the bounded search-model input after workspace and time filtering.
+fn candidate_text(text: &str) -> String {
+    use serde_json::Value;
+    let text = text.trim();
+    let fallback = || text.chars().take(8000).collect();
+    if text.len() > 1024 * 1024 || !text.starts_with('{') || !text.contains("soorin-soc-v2:") {
+        return fallback();
+    }
+    let Ok(doc) = serde_json::from_str::<Value>(text) else {
+        return fallback();
+    };
+    if !doc["external_id"]
+        .as_str()
+        .is_some_and(|id| id.starts_with("soorin-soc-v2:"))
+    {
+        return fallback();
+    }
+    let (Some(names), Some(statements)) = (doc["n"].as_array(), doc["s"].as_array()) else {
+        return fallback();
+    };
+    let mut labels = std::collections::HashMap::new();
+    for row in names {
+        if let (Some(id), Some(name)) = (row[0].as_str(), row[1].as_str()) {
+            labels.entry(id).or_insert(name);
+        }
+    }
+    let mut lines = Vec::new();
+    if let Some(time) = doc["doc_time"].as_str() {
+        lines.push(time.to_owned());
+    }
+    // Put source identity before potentially numerous relations and evidence references.
+    if let Some(row) = statements.iter().find(|r| r[2] == "has source record id") {
+        for key in ["source_system", "source_instance", "source_record_id"] {
+            if let Some(value) = row[5][key].as_str() {
+                lines.push(format!("{key} {value}"));
+            }
+        }
+        if let Some(id) = row[4].as_str() {
+            lines.push(format!("record {id}"));
+        }
+    }
+    for row in statements {
+        let Some(predicate) = row[2].as_str() else {
+            continue;
+        };
+        if matches!(
+            predicate,
+            "has content checksum"
+                | "has evidence metadata"
+                | "has evidence manifest"
+                | "has structured attributes"
+                | "has source record id"
+        ) {
+            continue;
+        }
+        let subject = row[1]
+            .as_str()
+            .and_then(|id| labels.get(id))
+            .copied()
+            .unwrap_or("");
+        let object = row[3]
+            .as_str()
+            .and_then(|id| labels.get(id))
+            .copied()
+            .or_else(|| row[4].as_str());
+        if let Some(value) = object {
+            lines.push(format!("{subject} {predicate} {value}"));
+        }
+    }
+    if lines.is_empty() {
+        return fallback();
+    }
+    lines.join("\n").chars().take(8000).collect()
+}
+
 async fn rank(
     client: &reqwest::Client,
     cfg: &Config,
@@ -245,7 +320,7 @@ async fn apply_config(
             .map_err(|_| anyhow::anyhow!("search_capacity"))?;
         let texts: Vec<String> = chunks[..window]
             .iter()
-            .map(|c| c.text.trim().chars().take(8000).collect())
+            .map(|c| candidate_text(&c.text))
             .collect();
         let query: String = query.trim().chars().take(4000).collect();
         tokio::time::timeout(
@@ -540,5 +615,22 @@ mod tests {
             .await
             .is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod semantic_representation_tests {
+    use super::*;
+    #[test]
+    fn ranks_role_and_source_identity_before_repeated_provenance() {
+        let doc = serde_json::json!({"external_id":"soorin-soc-v2:fixture:id","doc_time":"2026-01-01",
+            "n":[["a","Alert A"],["ip","192.0.2.1"]], "s":[[null,"a","originated from","ip"],
+            [null,"a","has content checksum",null,"digest"],[null,"a","has source record id",null,"A",
+            {"source_system":"splunk","source_instance":"fixture","source_record_id":"A"}]]});
+        let view = candidate_text(&doc.to_string());
+        assert!(view.contains("Alert A originated from 192.0.2.1"));
+        assert!(view.contains("source_instance fixture"));
+        assert!(!view.contains("digest"));
+        assert_eq!(candidate_text(" ordinary document "), "ordinary document");
     }
 }
