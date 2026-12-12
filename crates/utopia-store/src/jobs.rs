@@ -719,6 +719,13 @@ pub async fn worker_owner(pool: &PgPool) -> anyhow::Result<sqlx::PgConnection> {
     Ok(conn)
 }
 
+/// Keep headroom for the HTTP admission and receipt readers. The worker
+/// owner and LISTEN connection are separate. A handler can still borrow
+/// multiple connections, so this bounds dispatch, not every SQL operation.
+pub fn effective_concurrency(requested: usize, connections: u32) -> usize {
+    requested.min(connections.saturating_sub(2).max(1) as usize)
+}
+
 pub async fn run_worker<F, Fut>(
     pool: PgPool,
     mut owner: sqlx::PgConnection,
@@ -753,7 +760,10 @@ where
         if pool.is_closed() {
             return Ok(());
         }
-        let cap = concurrency.load(Ordering::Acquire);
+        let cap = effective_concurrency(
+            concurrency.load(Ordering::Acquire),
+            pool.options().get_max_connections(),
+        );
         if cap == 0 && running.load(Ordering::Acquire) == 0 {
             return Ok(());
         }
@@ -820,7 +830,7 @@ mod writeback_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::{claim_one, deferred_retry_secs, retry_delay, PgPool};
+    use super::{claim_one, deferred_retry_secs, effective_concurrency, retry_delay, PgPool};
     use std::time::Duration;
 
     #[tokio::test]
@@ -913,6 +923,14 @@ mod tests {
         assert_eq!(claim_one(&mut tx, 1, 2).await?.unwrap().id, 2);
         tx.rollback().await?;
         Ok(())
+    }
+
+    #[test]
+    fn small_pools_bound_dispatch_and_keep_shutdown() {
+        assert_eq!(effective_concurrency(8, 8), 6);
+        assert_eq!(effective_concurrency(8, 16), 8);
+        assert_eq!(effective_concurrency(1, 2), 1);
+        assert_eq!(effective_concurrency(0, 8), 0);
     }
 
     #[test]

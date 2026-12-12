@@ -33,6 +33,8 @@ pub async fn get_deployment(
     Ok(Json(json!({
         "open_registration": open,
         "worker_concurrency": workers,
+        "effective_worker_concurrency": utopia_store::jobs::effective_concurrency(
+            workers.clamp(1, 256) as usize, state.pool.options().get_max_connections()),
         "default_ontology_lang": onto_lang,
         "model_limits": limits,
         "default_model_concurrency": dflt,

@@ -400,3 +400,17 @@ current_bound_document_version. A positive version requires a bound
 non-acceptance receipt and a live, ready, graph-complete document with the
 same rendered checksum. A missing version cannot authorize reopening a
 materialization quarantine. Different checksums or IDs require separate review.
+
+### Database capacity
+
+The admin deployment response reports effective_worker_concurrency. The
+scheduler limits the requested worker count to the larger of one and
+UTOPIA_DB_MAX_CONNECTIONS minus two. A shutdown request still drains to zero.
+With eight connections and eight requested workers this dispatches six.
+With sixteen and eight it dispatches eight. Some handlers borrow multiple
+connections. Monitor acquisition delay and database waits. An exhausted
+pool now returns HTTP 503 with database_pool_timeout. Preserve idempotency
+when retrying. In a disposable 2 CPU debug build the earlier 8/8 configuration
+returned two acquisition timeouts on 500 synthetic admissions. Both recovered
+using the original journal. This observation does not identify any historical
+production failures.
