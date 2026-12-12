@@ -1225,6 +1225,34 @@ async fn relation_status(
     Ok(json!({"expected_relation_key":predicate,"source_phrase":phrase,"binding":detail}))
 }
 
+/// A historical bound status alone does not establish that the current
+/// document still represents these frozen source bytes.
+pub(super) async fn current_bound_version(
+    pool: &sqlx::PgPool,
+    source: Uuid,
+    receipt: Uuid,
+    event: &Value,
+) -> anyhow::Result<Option<i32>> {
+    let rendered = render(event)?;
+    let external = format!("statements:{}", field(&rendered, "external_id")?);
+    Ok(sqlx::query_scalar(
+        "SELECT max(v.version) FROM soorin_ingestion_receipts r
+         JOIN documents d ON d.kb_id=r.kb_id AND d.source_id=r.source_id
+         JOIN document_versions v ON v.document_id=d.id
+         WHERE r.id=$1 AND r.source_id=$2 AND r.status='bound' AND r.acceptance_run IS NULL
+           AND r.source_key=$3 AND r.checksum=$4 AND d.external_key=$5 AND d.sha256=$6
+           AND d.deleted_at IS NULL AND d.status='ready' AND d.graph_status='done'",
+    )
+    .bind(receipt)
+    .bind(source)
+    .bind(source_key(event)?)
+    .bind(field(event, "content_checksum")?)
+    .bind(external)
+    .bind(rendered_checksum(&rendered)?)
+    .fetch_one(pool)
+    .await?)
+}
+
 fn rendered_checksum(rendered: &Value) -> anyhow::Result<String> {
     super::sources_routes::statements_document_checksum(&serde_json::to_vec(rendered)?)
         .map_err(anyhow::Error::msg)?

@@ -915,6 +915,18 @@ async fn receipt_replay_materialization_binding_and_tenant_isolation() -> anyhow
     soc_ingestion::process(&state, receipt_id).await?;
     let (_, bound) = receipt_diagnostic(app.clone(), kb, receipt_id, &session).await?;
     assert_eq!(bound["status"], "bound");
+    let mut proof = preview["canonical_event"].clone();
+    assert!(
+        soc_ingestion::current_bound_version(&pool, source, receipt_id, &proof)
+            .await?
+            .is_some()
+    );
+    proof["content_checksum"] = json!("wrong");
+    assert!(
+        soc_ingestion::current_bound_version(&pool, source, receipt_id, &proof)
+            .await?
+            .is_none()
+    );
     let (code, identity) = call(
         app.clone(),
         format!("/api/v1/kbs/{kb}/knowledge/resolve"),

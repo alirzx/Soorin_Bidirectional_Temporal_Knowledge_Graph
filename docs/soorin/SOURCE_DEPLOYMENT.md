@@ -393,3 +393,10 @@ Native synthetic testing exercised graph completion, a concurrent notification
 before defer, wrong-receipt rejection, replay and over-limit event rejection.
 The admission limits are 128 entities and 512 relations. Diagnostic truncation
 must never be used for binding proof.
+
+Operator receipt lookup is read-only. For an exact checksum under the
+authenticated source, preview includes the checksum and a nullable
+current_bound_document_version. A positive version requires a bound
+non-acceptance receipt and a live, ready, graph-complete document with the
+same rendered checksum. A missing version cannot authorize reopening a
+materialization quarantine. Different checksums or IDs require separate review.

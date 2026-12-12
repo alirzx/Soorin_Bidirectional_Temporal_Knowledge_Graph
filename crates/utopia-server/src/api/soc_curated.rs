@@ -176,7 +176,14 @@ pub async fn preview(
         ).bind(id).bind(key).bind(checksum).fetch_all(&state.pool).await?;
         result["receipt_lookup"] = match rows.first() {
             None => json!({"state":"absent"}),
-            Some((receipt, true)) => json!({"state":"accepted","receipt_id":receipt}),
+            Some((receipt, true)) => {
+                let version =
+                    super::soc_ingestion::current_bound_version(&state.pool, id, *receipt, event)
+                        .await
+                        .map_err(|_| fault("receipt_verification_failed"))?;
+                json!({"state":"accepted","receipt_id":receipt,
+                       "current_bound_document_version":version,"content_checksum":checksum})
+            }
             Some(_) => json!({"state":"conflict"}),
         };
     }
