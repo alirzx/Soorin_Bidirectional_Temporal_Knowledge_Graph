@@ -972,7 +972,12 @@ async fn process_locked(
             "soc_materialization_pending; document pending",
         ));
     };
-    let entities = receipt_entities(&state.pool, kb, event).await?;
+    // The diagnostic response cap must never bound authoritative proof.
+    let expected = event["entities"]
+        .as_array()
+        .filter(|entities| !entities.is_empty() && entities.len() <= 128)
+        .ok_or_else(|| anyhow::anyhow!("invalid_entity_count"))?;
+    let entities = receipt_entities(&state.pool, kb, expected).await?;
     if entities.iter().any(|e| !e["identity_conflict"].is_null()) {
         return Err(anyhow::Error::new(utopia_core::Terminal).context("soc_identity_conflict"));
     }
@@ -1099,11 +1104,11 @@ pub async fn summary(
 async fn receipt_entities(
     pool: &sqlx::PgPool,
     kb: Uuid,
-    event: &Value,
+    expected_entities: &[Value],
 ) -> anyhow::Result<Vec<Value>> {
     let types = utopia_store::graph::entity_types(pool, kb).await?;
     let mut rows = Vec::new();
-    for expected in event["entities"].as_array().into_iter().flatten().take(128) {
+    for expected in expected_entities {
         let key = field(expected, "entity_id")?;
         let binding = utopia_store::resolution::inspect_curated_canonical(pool, kb, key).await?;
         let kind = field(expected, "entity_type")?;
@@ -1290,7 +1295,8 @@ pub async fn diagnostics(
     .bind(id)
     .fetch_one(&state.pool)
     .await?;
-    let entities = receipt_entities(&state.pool, kb, &event).await?;
+    let expected = event["entities"].as_array().map_or(&[][..], Vec::as_slice);
+    let entities = receipt_entities(&state.pool, kb, &expected[..expected.len().min(128)]).await?;
     let jobs: Vec<Value> = sqlx::query_scalar(
         "SELECT jsonb_build_object('job_id',id,'kind',kind,'status',status,'attempts',attempts,
           'max_attempts',max_attempts,'run_at',run_at,'updated_at',updated_at,

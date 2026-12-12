@@ -117,7 +117,7 @@ run status
 
 Preflight checks the project inventory and volume names. After validating images,
 up creates both new volumes and invokes Compose with builds and pulls disabled.
-The init hook provisions utopia_app. Schema version 111 includes migration 10010.
+The init hook provisions utopia_app. Schema version 112 includes migration 10011.
 Register the first administrator through the private HTTPS origin or direct HTTP
 bound to loopback. In Admin → Deployment, close registration and confirm a second
 unauthenticated registration is refused. The database registration setting takes
@@ -375,3 +375,21 @@ Replace scheduler workers together when installing migration 10010. Older worker
 Exact admitted receipt replay preserves its current status, job and update time. An abandoned nonterminal receipt can still receive a job when the recorded job is missing. Terminal repair remains an explicit operator action. The receiver continues to scope identity by source and knowledge base. Use the existing `replayed` flag and receipt status to distinguish replay from completion.
 
 The job supervisor now owns the handler futures it dispatches. If the queue owner exits, its handlers are cancelled rather than detached. The next owner recovers the still-running rows and the existing writeback fence rejects the previous claim. Graceful shutdown still drains in-flight work. Committed effects before cancellation must remain idempotent.
+
+### Receipt wake-up and migration 10011
+
+Apply with the migration owner before deploying the new service. The new
+column on jobs records completion during a running claim. A matching submitted
+document reaching ready and graph done releases its deferred job. A terminal
+receipt transition releases the oldest waiting successor in its KB and source
+key. Neither event authorizes a successful binding. The worker must still
+verify every identity, typed relation, evidence link and current document
+checksum. Independent alignment and vector progress retain bounded polling.
+Notifications are transaction-scoped hints. Retry budgets and claim fencing
+remain authoritative. Roll back by retaining schema 112 and disabling intake
+while checking backup compatibility. Do not downgrade a backup manifest.
+
+Native synthetic testing exercised graph completion, a concurrent notification
+before defer, wrong-receipt rejection, replay and over-limit event rejection.
+The admission limits are 128 entities and 512 relations. Diagnostic truncation
+must never be used for binding proof.

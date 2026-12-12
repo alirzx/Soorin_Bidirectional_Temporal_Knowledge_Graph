@@ -33,6 +33,11 @@ fn canonical_python_vectors_and_nested_contract_validation() {
     for row in vectors["cases"].as_array().unwrap() {
         soc_ingestion::validate(&row["event"]).unwrap_or_else(|e| panic!("{}: {e}", row["name"]));
     }
+    for (key, limit) in [("entities", 128), ("relations", 512)] {
+        let mut event = fixture();
+        event[key] = json!(vec![event[key][0].clone(); limit + 1]);
+        assert!(super::soc_event_validation::validate(&event).is_err());
+    }
     for (key, bad) in [
         ("relations", json!({})),
         ("facts", json!(false)),
@@ -350,8 +355,52 @@ async fn receipt_replay_materialization_binding_and_tenant_isolation() -> anyhow
         .await;
     sqlx::query("INSERT INTO llm_settings(workspace_id,embed_base_url,embed_model,embed_dim) VALUES($1,$2,'synthetic',2)")
         .bind(ws).bind(provider.uri()).execute(&pool).await?;
+    // A repaired document should release its particular deferred parent.
+    let parent: i64 = sqlx::query_scalar(
+        "UPDATE jobs SET failure_class='deferred',run_at=now()+interval '15 seconds'
+         WHERE id=(SELECT job_id FROM soorin_ingestion_receipts WHERE id=$1) RETURNING id",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await?;
     crate::pipeline::process_document(&state, doc).await?;
     crate::extraction::extract_document(&state, doc, Default::default()).await?;
+    let ready: bool = sqlx::query_scalar(
+        "SELECT run_at<=now() AND status='queued' AND failure_class='deferred' FROM jobs WHERE id=$1",
+    )
+    .bind(parent)
+    .fetch_one(&pool)
+    .await?;
+    assert!(ready);
+    // A completion arriving before the defer acknowledgement is consumed
+    // exactly once. A different receipt cannot advance this job.
+    let mut tx = pool.begin().await?;
+    sqlx::query("UPDATE jobs SET status='running' WHERE id=$1")
+        .bind(parent)
+        .execute(&mut *tx)
+        .await?;
+    for (receipt, expected) in [(Uuid::now_v7(), false), (id, true)] {
+        sqlx::query("SELECT soorin_wake_receipt($1,$2)")
+            .bind(receipt)
+            .bind(parent)
+            .execute(&mut *tx)
+            .await?;
+        let marked: bool =
+            sqlx::query_scalar("SELECT soc_dependency_changed FROM jobs WHERE id=$1")
+                .bind(parent)
+                .fetch_one(&mut *tx)
+                .await?;
+        assert_eq!(marked, expected);
+    }
+    let released: bool = sqlx::query_scalar(
+        "UPDATE jobs SET status='queued', failure_class='deferred', run_at=now()+interval '15 seconds'
+         WHERE id=$1 RETURNING run_at<=clock_timestamp() AND NOT soc_dependency_changed",
+    )
+    .bind(parent)
+    .fetch_one(&mut *tx)
+    .await?;
+    assert!(released);
+    tx.rollback().await?;
     crate::soc_alignment::types(&pool, kb).await?;
     crate::soc_alignment::phrases(&pool, kb).await?;
     utopia_store::materialize::materialize(&pool, kb).await?;
