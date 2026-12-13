@@ -119,7 +119,7 @@ run status
 
 Preflight checks the project inventory and volume names. After validating images,
 up creates both new volumes and invokes Compose with builds and pulls disabled.
-The init hook provisions utopia_app. Schema version 113 includes migrations 10011 and 10012.
+The init hook provisions utopia_app. Schema version 114 includes migrations 10011, 10012 and 10013. Migration 10013 adds the SOC embedding work ledger and projection-waiter index. Preserve the ledger and verify owner/runtime permissions before enabling intake.
 Register the first administrator through the private HTTPS origin or direct HTTP
 bound to loopback. In Admin → Deployment, close registration and confirm a second
 unauthenticated registration is refused. The database registration setting takes
