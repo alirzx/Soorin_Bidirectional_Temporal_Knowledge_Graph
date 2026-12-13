@@ -655,38 +655,65 @@ async fn receipt_replay_materialization_binding_and_tenant_isolation() -> anyhow
     // completes. The old version must neither publish nor retain a lease.
     provider.reset().await;
     wiremock::Mock::given(wiremock::matchers::method("POST"))
-        .respond_with(wiremock::ResponseTemplate::new(200)
-            .set_body_json(json!({"data":[{"index":0,"embedding":[0.,1.]}]}))
-            .set_delay(std::time::Duration::from_millis(500)))
-        .mount(&provider).await;
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(json!({"data":[{"index":0,"embedding":[0.,1.]}]}))
+                .set_delay(std::time::Duration::from_millis(500)),
+        )
+        .mount(&provider)
+        .await;
     let replace = async {
         tokio::time::timeout(std::time::Duration::from_secs(4), async {
             while provider.received_requests().await.unwrap().is_empty() {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
-        }).await?;
+        })
+        .await?;
         sqlx::query("UPDATE documents SET sha256=repeat('a',64) WHERE id=$1")
-            .bind(doc).execute(&pool).await?;
-        Ok::<(),anyhow::Error>(())
+            .bind(doc)
+            .execute(&pool)
+            .await?;
+        Ok::<(), anyhow::Error>(())
     };
     let (result, replaced) = tokio::join!(
-        crate::soc_embedding::run_with_limits(&state,&document,&config,&client,(6,charged+12250)),
+        crate::soc_embedding::run_with_limits(
+            &state,
+            &document,
+            &config,
+            &client,
+            (6, charged + 12250)
+        ),
         replace
     );
     replaced?;
-    assert_eq!(result.unwrap_err().to_string(), "soc_embedding_version_changed");
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "soc_embedding_version_changed"
+    );
     let retired: (String, bool, i64, String) = sqlx::query_as(
         "SELECT w.outcome,w.lease IS NULL AND w.expires_at IS NULL,w.charged_ms,c.embedding_model
-         FROM soorin_soc_embedding_work w JOIN chunks c ON c.id=w.chunk_id WHERE w.document_id=$1")
-         .bind(doc).fetch_one(&pool).await?;
-    assert_eq!(retired, ("failed".into(),true,charged+12250,"obsolete".into()));
-    sqlx::query("UPDATE documents SET sha256=$2 WHERE id=$1").bind(doc).bind(&document.sha256)
-        .execute(&pool).await?;
+         FROM soorin_soc_embedding_work w JOIN chunks c ON c.id=w.chunk_id WHERE w.document_id=$1",
+    )
+    .bind(doc)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(
+        retired,
+        ("failed".into(), true, charged + 12250, "obsolete".into())
+    );
+    sqlx::query("UPDATE documents SET sha256=$2 WHERE id=$1")
+        .bind(doc)
+        .bind(&document.sha256)
+        .execute(&pool)
+        .await?;
     provider.reset().await;
     wiremock::Mock::given(wiremock::matchers::method("POST"))
-        .respond_with(wiremock::ResponseTemplate::new(200)
-            .set_body_json(json!({"data":[{"index":0,"embedding":[1.,0.]}]})))
-        .mount(&provider).await;
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(json!({"data":[{"index":0,"embedding":[1.,0.]}]})),
+        )
+        .mount(&provider)
+        .await;
     // Restore the tested vector's fingerprint for the remaining retrieval tests.
     let settings = utopia_store::settings::get(&pool, ws).await?.unwrap();
     sqlx::query("UPDATE chunks SET embedding_model=$2 WHERE document_id=$1")

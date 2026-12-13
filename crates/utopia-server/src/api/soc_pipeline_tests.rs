@@ -70,7 +70,15 @@ async fn structural_pipeline_http() -> anyhow::Result<()> {
         }
         let mut entry = json!({"kb":f.kb,"source":f.source,"tenant":tenant,"read":pat,"push":key});
         if soc {
-            let (_, status) = utopia_store::tokens::issue(&pool, f.user, "QA status", "receipt_status", Some(&[f.kb]), None).await?;
+            let (_, status) = utopia_store::tokens::issue(
+                &pool,
+                f.user,
+                "QA status",
+                "receipt_status",
+                Some(&[f.kb]),
+                None,
+            )
+            .await?;
             entry["status"] = json!(status);
         }
         access.push(entry);

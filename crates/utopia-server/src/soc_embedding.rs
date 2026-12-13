@@ -264,7 +264,7 @@ pub(crate) async fn run_with_limits(
     let mut result = result.context("soc_embedding_timeout").and_then(|v| v);
     let mut tx = pool.begin().await?;
     if result.is_ok() {
-    let valid:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM documents d JOIN chunks c ON c.document_id=d.id
+        let valid:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM documents d JOIN chunks c ON c.document_id=d.id
         WHERE d.id=$1 AND d.sha256=$2 AND d.deleted_at IS NULL AND c.id=$3 AND c.doc_version=$4
          AND c.superseded_at IS NULL AND c.doc_version=(SELECT max(version) FROM document_versions WHERE document_id=d.id) FOR SHARE OF d)")
         .bind(doc.id).bind(&doc.sha256).bind(chunk).bind(version).fetch_one(&mut *tx).await?;
