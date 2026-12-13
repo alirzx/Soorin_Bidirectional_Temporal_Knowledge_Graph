@@ -161,12 +161,19 @@ async fn call(app: Router, path: String, token: &str, body: Value) -> anyhow::Re
     Ok((status, serde_json::from_slice(&bytes)?))
 }
 
-#[tokio::test]
-async fn receipt_replay_materialization_binding_and_tenant_isolation() -> anyhow::Result<()> {
-    let Some(url) = utopia_store::test_db::url() else {
-        return Ok(());
-    };
-    let pool = sqlx::PgPool::connect(&url).await?;
+struct RuntimeFixture {
+    org: Uuid,
+    ws: Uuid,
+    kb: Uuid,
+    other_kb: Uuid,
+    user: Uuid,
+    source: Uuid,
+    state: AppState,
+    cfg: utopia_core::config::AppConfig,
+    dir: tempfile::TempDir,
+}
+
+async fn setup_runtime(pool: &sqlx::PgPool) -> anyhow::Result<RuntimeFixture> {
     let (org, ws, kb, other_kb, user, source) = (
         Uuid::now_v7(),
         Uuid::now_v7(),
@@ -182,8 +189,8 @@ async fn receipt_replay_materialization_binding_and_tenant_isolation() -> anyhow
       INSERT INTO kb_members(kb_id,user_id,role) VALUES('{kb}','{user}','admin');
       INSERT INTO sources(id,kb_id,kind,name,ingest_token) VALUES('{source}','{kb}','statements','synthetic','synthetic-only-token');
       INSERT INTO soorin_kb_tenants(kb_id,tenant_id,source_system,source_instance) VALUES('{kb}','tenant-blue','splunk','splunk-e2e');"))
-      .execute(&pool).await?;
-    install_soc_ontology(&pool, kb).await?;
+      .execute(pool).await?;
+    install_soc_ontology(pool, kb).await?;
     let dir = tempfile::tempdir()?;
     let cfg = utopia_core::config::AppConfig {
         data_dir: dir.path().to_string_lossy().into_owned(),
@@ -193,6 +200,39 @@ async fn receipt_replay_materialization_binding_and_tenant_isolation() -> anyhow
         &dir.path().join("search"),
     )?);
     let state = AppState::new(pool.clone(), &cfg, search, "test-only".into());
+    Ok(RuntimeFixture {
+        org,
+        ws,
+        kb,
+        other_kb,
+        user,
+        source,
+        state,
+        cfg,
+        dir,
+    })
+}
+
+#[path = "soc_queue_tests.rs"]
+mod queue;
+
+#[tokio::test]
+async fn receipt_replay_materialization_binding_and_tenant_isolation() -> anyhow::Result<()> {
+    let Some(url) = utopia_store::test_db::url() else {
+        return Ok(());
+    };
+    let pool = sqlx::PgPool::connect(&url).await?;
+    let RuntimeFixture {
+        org,
+        ws,
+        kb,
+        other_kb,
+        user,
+        source,
+        state,
+        cfg,
+        dir: _dir,
+    } = setup_runtime(&pool).await?;
     let app = router(state.clone(), &cfg);
     let session = crate::auth::issue_token(&state, user)?;
     // Source boundaries protect established provisional v1 keys, which omit
@@ -303,6 +343,29 @@ async fn receipt_replay_materialization_binding_and_tenant_isolation() -> anyhow
         .bind(source).execute(&pool).await?;
     let pending = soc_ingestion::process(&state, id).await.unwrap_err();
     assert!(utopia_core::is_deferred(&pending).is_some());
+    // The dependency marker exists while this receipt awaits its document.
+    // Wakeups are scoped hints and cannot advance the receipt itself.
+    let parent: i64 = sqlx::query_scalar(
+        "UPDATE jobs SET failure_class='deferred',run_at=now()+interval '15 seconds'
+        WHERE id=(SELECT job_id FROM soorin_ingestion_receipts WHERE id=$1) RETURNING id",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await?;
+    soc_ingestion::wake_projected(&pool, other_kb).await?;
+    assert!(
+        !sqlx::query_scalar::<_, bool>("SELECT run_at<=now() FROM jobs WHERE id=$1")
+            .bind(parent)
+            .fetch_one(&pool)
+            .await?
+    );
+    soc_ingestion::wake_projected(&pool, kb).await?;
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT run_at<=now() FROM jobs WHERE id=$1")
+            .bind(parent)
+            .fetch_one(&pool)
+            .await?
+    );
     let leased: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM soorin_ingestion_leases WHERE source_id=$1)",
     )
@@ -501,7 +564,99 @@ async fn receipt_replay_materialization_binding_and_tenant_isolation() -> anyhow
         inserted += result["new_jobs"].as_u64().unwrap();
     }
     assert_eq!(inserted, 1);
-    crate::dispatch(&state, &enrichment).await?;
+    // Two workers racing a stale-model repair consume a single reservation.
+    let before = provider.received_requests().await.unwrap().len();
+    let (a, b) = tokio::join!(
+        crate::dispatch(&state, &enrichment),
+        crate::dispatch(&state, &enrichment)
+    );
+    for r in [a, b] {
+        if let Err(e) = r {
+            assert!(utopia_core::is_deferred(&e).is_some(), "{e:#}");
+        }
+    }
+    assert_eq!(
+        provider.received_requests().await.unwrap().len(),
+        before + 1
+    );
+    let attempts: i32 =
+        sqlx::query_scalar("SELECT attempts FROM soorin_soc_embedding_work WHERE document_id=$1")
+            .bind(doc)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(attempts, 4);
+    // Simulate an expired worker after its fourth reservation. A fresh dispatch
+    // must not spend that allowance again, even if the previous output is lost.
+    sqlx::query("UPDATE chunks SET embedding_model='obsolete' WHERE document_id=$1")
+        .bind(doc)
+        .execute(&pool)
+        .await?;
+    sqlx::query("UPDATE soorin_soc_embedding_work SET outcome='running',lease=$2,expires_at=now()-interval '1 minute' WHERE document_id=$1").bind(doc).bind(Uuid::now_v7()).execute(&pool).await?;
+    for _ in 0..2 {
+        let err = crate::dispatch(&state, &enrichment).await.unwrap_err();
+        assert!(utopia_core::is_terminal(&err), "{err:#}");
+    }
+    let (_, limited) = receipt_diagnostic(app.clone(), kb, id, &session).await?;
+    assert_eq!(limited["document"]["embedding_outcome"], "limited");
+    assert_eq!(limited["readiness"]["semantic_index_ready"], false);
+    assert_eq!(limited["readiness"]["graph_extracted"], true);
+    assert_eq!(
+        provider.received_requests().await.unwrap().len(),
+        before + 1
+    );
+    // A timeout may leave the provider running. The entire dispatch window
+    // remains charged even if a different worker immediately attempts recovery.
+    let config = utopia_store::settings::get(&pool, ws).await?.unwrap();
+    let client = crate::llm_util::embed_client(&config).unwrap();
+    let document = utopia_store::documents::get(&pool, doc).await?;
+    let charged: i64 =
+        sqlx::query_scalar("SELECT charged_ms FROM soorin_soc_embedding_work WHERE document_id=$1")
+            .bind(doc)
+            .fetch_one(&pool)
+            .await?;
+    provider.reset().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(1)),
+        )
+        .mount(&provider)
+        .await;
+    let err = crate::soc_embedding::run_with_limits(
+        &state,
+        &document,
+        &config,
+        &client,
+        (6, charged + 250),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("soc_embedding_timeout"), "{err:#}");
+    let err = crate::soc_embedding::run_with_limits(
+        &state,
+        &document,
+        &config,
+        &client,
+        (6, charged + 250),
+    )
+    .await
+    .unwrap_err();
+    assert!(utopia_core::is_terminal(&err));
+    assert_eq!(provider.received_requests().await.unwrap().len(), 1);
+    provider.reset().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(json!({"data":[{"index":0,"embedding":[1.,0.]}]})),
+        )
+        .mount(&provider)
+        .await;
+    // Restore the tested vector's fingerprint for the remaining retrieval tests.
+    let settings = utopia_store::settings::get(&pool, ws).await?.unwrap();
+    sqlx::query("UPDATE chunks SET embedding_model=$2 WHERE document_id=$1")
+        .bind(doc)
+        .bind(utopia_store::soorin_embeddings::identity(&settings))
+        .execute(&pool)
+        .await?;
     sqlx::query("DELETE FROM memberships WHERE workspace_id=$1 AND user_id=$2")
         .bind(ws)
         .bind(user)
@@ -1127,8 +1282,31 @@ async fn receipt_replay_materialization_binding_and_tenant_isolation() -> anyhow
         .unwrap()
         .iter()
         .any(|r| r["binding"]["evidence_link_status"] == false));
-    if let Some(path) = std::env::var_os("AISOC_TKG_TEST_CURATED_CORPUS") {
-        let corpus = std::fs::read_to_string(path)?;
+    {
+        let path = std::env::var_os("AISOC_TKG_TEST_CURATED_CORPUS");
+        let builtin = path.is_none();
+        let corpus=match path {
+            Some(path)=>std::fs::read_to_string(path)?,
+            None=>(0..3).map(|i|json!({"profile":"agentic-soc.splunk-curated.v1","record":{
+                "alert_row_id":format!("synthetic-efficiency-{i}"),"event_time":"2026-11-01T10:00:00Z",
+                "title":"Synthetic replay","src_ip":if i==2{"192.0.2.21"}else{"192.0.2.20"}
+            }}).to_string()).collect::<Vec<_>>().join("\n"),
+        };
+        let rate: u32 = std::env::var("SOORIN_QA_PER_HOUR")
+            .unwrap_or_default()
+            .parse()
+            .unwrap_or_default();
+        let trace = builtin || std::env::var_os("SOORIN_QA_TRACE").is_some();
+        if trace {
+            sqlx::query("INSERT INTO llm_settings(workspace_id,embed_base_url,embed_model,embed_dim) VALUES($1,$2,$3,1024)")
+                .bind(ws).bind(provider.uri()).bind(utopia_llm::SOORIN_CPU_EMBED_MODEL).execute(&pool).await?;
+            provider.reset().await;
+            wiremock::Mock::given(wiremock::matchers::method("POST")).respond_with(|r: &wiremock::Request| {
+                let body:Value=r.body_json().unwrap();
+                let n=body["input"].as_array().unwrap().len();
+                wiremock::ResponseTemplate::new(200).set_body_json(json!({"data":(0..n).map(|i|json!({"index":i,"embedding":vec![0.03125;1024]})).collect::<Vec<_>>()}))
+            }).mount(&provider).await;
+        }
         let started = std::time::Instant::now();
         let mut preview_ms = Vec::new();
         let mut ingest_ms = Vec::new();
@@ -1144,6 +1322,17 @@ async fn receipt_replay_materialization_binding_and_tenant_isolation() -> anyhow
         let mut replayed = 0;
         for (index, line) in corpus.lines().enumerate() {
             assert!(index < 1_000, "qualification corpus must be bounded");
+            let due = if rate == 0 {
+                0.0
+            } else {
+                index as f64 * 3600.0 / rate as f64
+            };
+            let delay = due - started.elapsed().as_secs_f64();
+            if delay > 0.0 {
+                tokio::time::sleep(std::time::Duration::from_secs_f64(delay)).await;
+            }
+            let late_ms = (started.elapsed().as_secs_f64() - due) * 1000.;
+            let begin = std::time::Instant::now();
             let body: Value = serde_json::from_str(line)?;
             let row = &body["record"]["alert_row_id"];
             let phase = std::time::Instant::now();
@@ -1197,7 +1386,9 @@ async fn receipt_replay_materialization_binding_and_tenant_isolation() -> anyhow
                     .unwrap()
                     .parse()?;
                 crate::pipeline::process_document(&state, document).await?;
+                let prepared = phase.elapsed().as_secs_f64() * 1000.;
                 crate::extraction::extract_document(&state, document, Default::default()).await?;
+                let extracted = phase.elapsed().as_secs_f64() * 1000.;
                 crate::soc_alignment::types(&pool, kb).await?;
                 crate::soc_alignment::phrases(&pool, kb).await?;
                 utopia_store::materialize::materialize(&pool, kb).await?;
@@ -1205,6 +1396,52 @@ async fn receipt_replay_materialization_binding_and_tenant_isolation() -> anyhow
                 let (_, detail) = receipt_diagnostic(app.clone(), kb, receipt_id, &session).await?;
                 assert_eq!(detail["status"], "bound");
                 materialization_ms.push(phase.elapsed().as_secs_f64() * 1000.0);
+                let graph = begin.elapsed().as_secs_f64() * 1000.;
+                if trace {
+                    let job: utopia_store::jobs::Job=sqlx::query_as("SELECT id,kind,payload,attempts,max_attempts,now() AS locked_at FROM jobs WHERE kind='soc_reembed_document' AND payload->>'document_id'=$1")
+                        .bind(document.to_string()).fetch_one(&pool).await?;
+                    let embedding = std::time::Instant::now();
+                    crate::dispatch(&state, &job).await?;
+                    let semantic = begin.elapsed().as_secs_f64() * 1000.;
+                    let embed_ms = embedding.elapsed().as_secs_f64() * 1000.;
+                    let req = provider.received_requests().await.unwrap();
+                    if builtin {
+                        assert_eq!(req.len(), [1, 1, 2][index]);
+                        let (_, proof) =
+                            receipt_diagnostic(app.clone(), kb, receipt_id, &session).await?;
+                        assert_eq!(proof["readiness"]["semantic_index_ready"], true);
+                        assert_eq!(
+                            proof["document"]["embedding_outcome"],
+                            if index == 1 { "reused" } else { "stored" }
+                        );
+                    }
+                    let inputs: Vec<String> = req
+                        .iter()
+                        .flat_map(|r| {
+                            r.body_json::<Value>().unwrap()["input"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .map(|x| x.as_str().unwrap().to_string())
+                                .collect::<Vec<_>>()
+                        })
+                        .collect();
+                    if let Some(path) = std::env::var_os("SOORIN_QA_SYNTHETIC_REQUESTS") {
+                        // Explicit offline test fixture export only, never provider headers.
+                        let inputs: Vec<Value> = req
+                            .iter()
+                            .map(|r| r.body_json::<Value>().unwrap()["input"].clone())
+                            .collect();
+                        std::fs::write(path, serde_json::to_vec(&inputs)?)?;
+                    }
+                    let counts:Value=sqlx::query_scalar("SELECT jsonb_build_object('jobs',(SELECT jsonb_agg(kind ORDER BY kind) FROM jobs WHERE payload->>'document_id'=$1 OR id=(SELECT job_id FROM soorin_ingestion_receipts WHERE id=$2)),'chunks',count(*),'vectors',count(embedding),'bytes',sum(octet_length(text)),'entities',(SELECT count(*) FROM entities WHERE kb_id=$4),'facts',(SELECT count(*) FROM facts WHERE kb_id=$4)) FROM chunks WHERE document_id=$3 AND superseded_at IS NULL")
+                        .bind(document.to_string()).bind(receipt_id).bind(document).bind(kb).fetch_one(&pool).await?;
+                    assert_eq!(counts["vectors"], 1);
+                    println!(
+                        "TKG_TRACE {}",
+                        json!({"i":index,"late":late_ms,"prepared":prepared,"extraction":extracted-prepared,"graph":graph,"semantic":semantic,"embed":embed_ms,"requests_total":req.len(),"items_total":inputs.len(),"chars_total":inputs.iter().map(|x|x.chars().count()).sum::<usize>(),"counts":counts})
+                    );
+                }
                 let (code, resolved) = call(app.clone(), format!("/api/v1/kbs/{kb}/knowledge/resolve"), &pat,
                     json!({"tenant_id":"tenant-blue","source_system":"splunk","source_instance":"splunk-e2e",
                            "entity_type":"SecurityAlert","authority_name":"soc_alert_row_id","source_identifier":row})).await?;
@@ -1221,7 +1458,8 @@ async fn receipt_replay_materialization_binding_and_tenant_isolation() -> anyhow
         assert!(admitted > 0);
         fn latency(samples: &mut [f64]) -> Value {
             samples.sort_by(f64::total_cmp);
-            json!({"count":samples.len(), "p50":samples[samples.len()/2],
+            json!({"count":samples.len(),"mean":samples.iter().sum::<f64>()/samples.len() as f64,
+                   "p99":samples[(samples.len()-1)*99/100],"p50":samples[samples.len()/2],
                    "p95":samples[(samples.len()-1)*95/100], "max":samples[samples.len()-1]})
         }
         println!(

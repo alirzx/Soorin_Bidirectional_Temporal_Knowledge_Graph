@@ -11,6 +11,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use utopia_core::AppError;
 use uuid::Uuid;
 
+#[path = "soc_ner.rs"]
+pub(crate) mod ner;
 const LIMIT: usize = 1024 * 1024;
 static CAPACITY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
@@ -160,7 +162,10 @@ pub async fn preview(
     headers: HeaderMap,
     raw: Bytes,
 ) -> ApiResult<Json<Value>> {
-    let mut result = normalize(&state, id, &headers, raw).await?;
+    let mut result = normalize(&state, id, &headers, raw.clone()).await?;
+    if headers.get("x-soorin-ner-review").is_some_and(|v| v == "1") {
+        ner::review(&state, id, &raw, &mut result).await;
+    }
     if headers
         .get("x-soorin-receipt-lookup")
         .is_some_and(|h| h == "1")

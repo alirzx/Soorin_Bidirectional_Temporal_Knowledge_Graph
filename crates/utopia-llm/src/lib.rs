@@ -613,6 +613,16 @@ impl LlmClient {
         self
     }
 
+    /// One review-only call. Same egress and privacy checks as embeddings.
+    pub async fn review_ner(&self, text: &str) -> anyhow::Result<serde_json::Value> {
+        anyhow::ensure!(
+            !text.is_empty() && text.len() <= 384,
+            "invalid NER input size"
+        );
+        self.json_response("/ner", &serde_json::json!({"model":self.model,"text":text}))
+            .await
+    }
+
     async fn json_response(
         &self,
         path: &str,

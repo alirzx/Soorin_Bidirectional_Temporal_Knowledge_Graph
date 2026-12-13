@@ -649,6 +649,22 @@ fn render(event: &Value) -> anyhow::Result<Value> {
     )
 }
 
+/// A hint only. The existing timer covers races, lock contention and overflow.
+/// Prefer older waiters. Never change retry counters or release a failed job.
+pub(crate) async fn wake_projected(pool: &sqlx::PgPool, kb: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "SELECT soorin_wake_receipt(w.id,w.job_id) FROM (
+            SELECT r.id,r.job_id FROM soorin_ingestion_receipts r
+            JOIN jobs j ON j.id=r.job_id
+            WHERE r.kb_id=$1 AND r.status='submitted' AND r.failure_code='soc_materialization_pending'
+              AND j.kind='soc_ingest' AND (j.status='running' OR
+                (j.status='queued' AND j.failure_class='deferred' AND j.run_at>now()))
+            ORDER BY r.updated_at,r.id LIMIT 32 FOR UPDATE OF j SKIP LOCKED
+        ) w")
+        .bind(kb).execute(pool).await?;
+    Ok(())
+}
+
 pub async fn process(state: &AppState, id: Uuid) -> anyhow::Result<()> {
     let (kb, source_id, event, status): (Uuid, Uuid, Value, String) = sqlx::query_as(
         "SELECT kb_id,source_id,payload,status FROM soorin_ingestion_receipts WHERE id=$1",
@@ -821,6 +837,8 @@ async fn process_locked(
         return Ok(());
     }
     if status == "pending" {
+        let event_time =
+            chrono::DateTime::parse_from_rfc3339(field(event, "event_time")?)?.to_utc();
         for entity in event["entities"].as_array().unwrap() {
             for (authority_name, authority) in entity["source_identifiers"]
                 .as_object()
@@ -847,11 +865,7 @@ async fn process_locked(
                         canonical_key: field(entity, "entity_id")?,
                         status: "active",
                         source_revision_id: event["source_revision_id"].as_str(),
-                        observed_at: chrono::DateTime::parse_from_rfc3339(field(
-                            event,
-                            "observed_at",
-                        )?)?
-                        .with_timezone(&chrono::Utc),
+                        observed_at: observed,
                         provenance: &json!({"receipt_id":id,"checksum":event["content_checksum"]}),
                     },
                 )
@@ -877,17 +891,15 @@ async fn process_locked(
                             .iter()
                             .filter_map(Value::as_str),
                     );
-                    for alias in aliases {
+                    let mut seen = std::collections::HashSet::new();
+                    for alias in aliases.into_iter().filter(|name| seen.insert(*name)) {
                         utopia_store::soorin_identity::record_alias(
                             &state.pool,
                             kb,
                             identity_id,
                             alias,
                             &alias.to_lowercase(),
-                            Some(
-                                chrono::DateTime::parse_from_rfc3339(field(event, "event_time")?)?
-                                    .to_utc(),
-                            ),
+                            Some(event_time),
                             None,
                             chrono::Utc::now(),
                             &provenance,
@@ -904,13 +916,13 @@ async fn process_locked(
         .execute(&state.pool)
         .await?;
     }
+    let rendered = render(event)?;
     if status != "submitted" {
-        let payload = render(event)?;
         let source = utopia_store::sources::get(&state.pool, source_id).await?;
         super::sources_routes::handle_statements_push(
             state,
             &source,
-            &serde_json::to_vec(&payload)?,
+            &serde_json::to_vec(&rendered)?,
         )
         .await
         .map_err(|_| anyhow::anyhow!("soc_statements_submission_failed"))?;
@@ -921,7 +933,6 @@ async fn process_locked(
         .execute(&state.pool)
         .await?;
     }
-    let rendered = render(event)?;
     let external_key = format!("statements:{}", field(&rendered, "external_id")?);
     if let Some(child) = failed_child(&state.pool, kb, source_id, &external_key).await? {
         if child.failure_class.as_deref() == Some("terminal") {
@@ -929,6 +940,23 @@ async fn process_locked(
         }
         return Err(wait_for_dependency("soc_document_repair_required"));
     }
+    let key = external_key;
+    let expected_sha = rendered_checksum(&rendered)?;
+    let document_id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM documents WHERE kb_id=$1 AND source_id=$2 AND external_key=$3
+         AND deleted_at IS NULL AND status='ready' AND graph_status='done' AND sha256=$4",
+    )
+    .bind(kb)
+    .bind(source_id)
+    .bind(&key)
+    .bind(&expected_sha)
+    .fetch_optional(&state.pool)
+    .await?;
+    let Some(document_id) = document_id else {
+        return Err(wait_for_dependency(
+            "soc_materialization_pending; document pending",
+        ));
+    };
     let mut missing = false;
     let keys: Vec<&str> = event["entities"]
         .as_array()
@@ -955,23 +983,6 @@ async fn process_locked(
             "soc_materialization_pending; identities pending",
         ));
     }
-    let key = external_key;
-    let expected_sha = rendered_checksum(&rendered)?;
-    let document_id: Option<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM documents WHERE kb_id=$1 AND source_id=$2 AND external_key=$3
-         AND deleted_at IS NULL AND status='ready' AND graph_status='done' AND sha256=$4",
-    )
-    .bind(kb)
-    .bind(source_id)
-    .bind(&key)
-    .bind(&expected_sha)
-    .fetch_optional(&state.pool)
-    .await?;
-    let Some(document_id) = document_id else {
-        return Err(wait_for_dependency(
-            "soc_materialization_pending; document pending",
-        ));
-    };
     // The diagnostic response cap must never bound authoritative proof.
     let expected = event["entities"]
         .as_array()
@@ -1081,6 +1092,67 @@ pub struct ReadinessQuery {
     alert_id: String,
 }
 
+#[derive(sqlx::FromRow)]
+struct DocumentProof {
+    id: Uuid,
+    status: String,
+    graph_status: String,
+    matches_receipt: bool,
+    version: Option<i32>,
+    bound_version: Option<i32>,
+    embed_model: Option<String>,
+    embed_base_url: Option<String>,
+    embed_dim: Option<i32>,
+    vector_model: Option<String>,
+    outcome: Option<String>,
+    attempts: Option<i32>,
+    charged_ms: Option<i64>,
+}
+impl DocumentProof {
+    fn semantic(&self) -> bool {
+        self.matches_receipt
+            && self.embed_base_url.is_some()
+            && self.embed_model.is_some()
+            && self.vector_model.as_ref().is_some_and(|hash| {
+                hash == &utopia_store::soorin_embeddings::fingerprint(
+                    self.embed_base_url.as_deref(),
+                    self.embed_model.as_deref(),
+                    self.embed_dim,
+                )
+            })
+    }
+}
+
+async fn document_proof(
+    pool: &sqlx::PgPool,
+    kb: Uuid,
+    source: Uuid,
+    receipt: Uuid,
+    event: &Value,
+    key: &str,
+    rendered: &Value,
+) -> anyhow::Result<Option<DocumentProof>> {
+    Ok(sqlx::query_as(
+        "SELECT d.id,d.status,d.graph_status,d.sha256=$4 AS matches_receipt,v.version,
+          CASE WHEN d.status='ready' AND d.graph_status='done' AND d.sha256=$4
+           AND r.status='bound' AND r.source_key=$6 AND r.checksum=$7 AND r.acceptance_run IS NULL
+           THEN v.version END AS bound_version,
+          l.embed_base_url,l.embed_model,l.embed_dim,w.outcome,w.attempts,w.charged_ms,
+          (SELECT CASE WHEN count(DISTINCT c.embedding_model)=1 AND bool_and(
+            c.embedding_model IS NOT NULL AND c.embedding IS NOT NULL AND vector_norm(c.embedding)>0
+            AND (l.embed_dim IS NULL OR vector_dims(c.embedding)=l.embed_dim)
+            AND c.doc_version=v.version AND v.version IS NOT NULL)
+           THEN min(c.embedding_model) END FROM chunks c
+           WHERE c.document_id=d.id AND c.superseded_at IS NULL) AS vector_model
+         FROM documents d JOIN soorin_ingestion_receipts r ON r.kb_id=d.kb_id AND r.source_id=d.source_id
+         JOIN knowledge_bases k ON k.id=d.kb_id LEFT JOIN llm_settings l ON l.workspace_id=k.workspace_id
+         CROSS JOIN LATERAL (SELECT max(version) AS version FROM document_versions WHERE document_id=d.id) v
+         LEFT JOIN soorin_soc_embedding_work w ON w.document_id=d.id AND w.version=v.version
+         WHERE d.kb_id=$1 AND d.source_id=$2 AND d.external_key=$3 AND d.deleted_at IS NULL AND r.id=$5")
+        .bind(kb).bind(source).bind(key).bind(rendered_checksum(rendered)?).bind(receipt)
+        .bind(source_key(event)?).bind(field(event,"content_checksum")?).fetch_optional(pool).await?)
+}
+
 /// Current observations only. A receipt-status PAT cannot resolve graph identities.
 pub async fn readiness(
     State(state): State<AppState>,
@@ -1116,27 +1188,32 @@ pub async fn readiness(
     .map_err(|_| AppError::NotFound)?;
     let Json(identity) =
         super::soc_knowledge::resolve(State(state.clone()), reader, Path(kb), Json(query)).await?;
-    let rendered = render(&event)?;
-    let external = format!("statements:{}", field(&rendered, "external_id")?);
-    let doc: Option<(bool, bool)> = sqlx::query_as(
-        "SELECT d.sha256=$4,(SELECT count(*)>0 AND count(embedding)=count(*) FROM chunks
-         WHERE document_id=d.id AND superseded_at IS NULL) FROM documents d
-         WHERE kb_id=$1 AND source_id=$2 AND external_key=$3 AND deleted_at IS NULL",
-    )
-    .bind(kb)
-    .bind(q.source_id)
-    .bind(external)
-    .bind(rendered_checksum(&rendered)?)
-    .fetch_optional(&state.pool)
-    .await?;
-    let version = current_bound_version(&state.pool, q.source_id, q.receipt_id, &event).await?;
+    // Pending probes still pass through scoped resolution for ambiguity and access.
+    // Read one document snapshot for the receipt proof and optional vector coverage.
+    let doc = if status == "bound" {
+        let rendered = render(&event)?;
+        let key = format!("statements:{}", field(&rendered, "external_id")?);
+        document_proof(
+            &state.pool,
+            kb,
+            q.source_id,
+            q.receipt_id,
+            &event,
+            &key,
+            &rendered,
+        )
+        .await?
+    } else {
+        None
+    };
+    let version = doc.as_ref().and_then(|d| d.bound_version);
     let root = &identity["candidates"][0]["entity_id"];
     let reason = match delivery.as_str() {
         "terminal_failure" | "quarantined" => "quarantined",
         "failed_recoverable" | "retryable_failure" => "recoverable",
         _ if identity["status"] == "ambiguous" => "ambiguous",
         _ if status != "bound" => "pending",
-        _ if doc.is_none_or(|(matches, _)| !matches) => "superseded",
+        _ if doc.as_ref().is_none_or(|d| !d.matches_receipt) => "superseded",
         _ if version.is_none() || identity["status"] != "resolved" || !root.is_string() => {
             "incomplete"
         }
@@ -1147,7 +1224,7 @@ pub async fn readiness(
         "tenant_id":q.tenant_id,"source_id":q.source_id,"receipt_id":q.receipt_id,
         "status":reason,"document_version":version,"graph_ready":reason=="ready",
         "root_id":if reason=="ready"{root.clone()}else{Value::Null},
-        "semantic_index_ready":doc==Some((true,true)), "typed_facts_ready":null,
+        "semantic_index_ready":version.is_some() && doc.as_ref().is_some_and(DocumentProof::semantic), "typed_facts_ready":null,
         "observed_at":chrono::Utc::now()}),
     ))
 }
@@ -1386,18 +1463,11 @@ pub async fn diagnostics(
     ).bind(kb).bind(id).fetch_optional(&state.pool).await?.ok_or(AppError::NotFound)?;
     let rendered = render(&event)?;
     let key = format!("statements:{}", field(&rendered, "external_id")?);
-    let document: Option<Value> = sqlx::query_scalar(
-        "SELECT jsonb_build_object('document_id',id,'status',status, 'graph_status',graph_status,'matches_receipt',sha256=$4,
-         'all_chunks_embedded',(SELECT COUNT(*)>0 AND COUNT(embedding)=COUNT(*) FROM chunks
-           WHERE document_id=documents.id AND superseded_at IS NULL),'document_version' ,(SELECT COALESCE(MAX(version),1) FROM document_versions WHERE document_id=documents.id))
-         FROM documents WHERE kb_id=$1 AND source_id=$2 AND external_key=$3 AND deleted_at IS NULL",
-    )
-    .bind(kb)
-    .bind(source)
-    .bind(&key)
-    .bind(rendered_checksum(&rendered)?)
-    .fetch_optional(&state.pool)
-    .await?;
+    let document=document_proof(&state.pool,kb,source,id,&event,&key,&rendered).await?.map(|d|json!({
+        "document_id":d.id,"status":d.status,"graph_status":d.graph_status,"matches_receipt":d.matches_receipt,
+        "document_version":d.version.unwrap_or(1),"all_chunks_embedded":d.semantic(),
+        "embedding_outcome":d.outcome,"embedding_attempts":d.attempts,"embedding_charged_ms":d.charged_ms
+    }));
     let delivery: String = sqlx::query_scalar(
         "SELECT delivery_state FROM soorin_receipt_delivery WHERE kb_id=$1 AND id=$2",
     )

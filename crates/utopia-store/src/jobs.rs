@@ -439,9 +439,20 @@ async fn claim_one(
                ) AND NOT EXISTS (
                  SELECT 1 FROM soorin_ingestion_leases l
                  WHERE l.source_id::text=jobs.payload->>'source_id' AND l.expires_at>=now())))
-               AND (kind <> 'materialize_inferences' OR NOT EXISTS (
+               -- A SOC date pass enqueues the same projection at commit.
+               -- Leave this queued snapshot available to coalesce until the
+               -- earlier pass finishes. Later arrivals cannot starve this job.
+               AND (kind <> 'materialize_typed' OR NOT EXISTS (
+                 SELECT 1 FROM jobs active
+                 JOIN documents d ON d.id=CASE WHEN pg_input_is_valid(active.payload->>'document_id','uuid')
+                                           THEN (active.payload->>'document_id')::uuid END
+                 WHERE active.kind='resolve_time' AND active.status='running'
+                   AND active.locked_at BETWEEN now()-interval '1 second' AND jobs.created_at
+                   AND d.kb_id::text=jobs.payload->>'kb_id'
+                   AND d.external_key LIKE 'statements:soorin-soc-v2:%'))
+               AND (kind NOT IN ('materialize_inferences','materialize_typed') OR NOT EXISTS (
                  SELECT 1 FROM jobs active WHERE active.status='running'
-                   AND active.kind='materialize_inferences' AND active.payload->>'kb_id'=jobs.payload->>'kb_id'))
+                   AND active.kind=jobs.kind AND active.payload->>'kb_id'=jobs.payload->>'kb_id'))
              ORDER BY run_at + CASE WHEN kind IN ('soc_ingest','process_document','extract_document')
                                    THEN interval '-30 seconds' ELSE interval '0' END, id
              FOR UPDATE SKIP LOCKED
@@ -889,6 +900,44 @@ mod tests {
         assert!(claim_one(&mut tx, 1, 8).await?.is_none());
         assert_eq!(claim_one(&mut tx, 2, 8).await?.unwrap().id, 3);
         assert!(claim_one(&mut tx, 2, 8).await?.is_none());
+        sqlx::query(
+            "INSERT INTO jobs(id,kind,payload) VALUES
+            (5,'materialize_typed',jsonb_build_object('kb_id','first')),
+            (6,'materialize_typed',jsonb_build_object('kb_id','first')),
+            (7,'materialize_typed',jsonb_build_object('kb_id','second'))",
+        )
+        .execute(&mut *tx)
+        .await?;
+        assert_eq!(claim_one(&mut tx, 2, 8).await?.unwrap().id, 5);
+        assert_eq!(claim_one(&mut tx, 2, 8).await?.unwrap().id, 7);
+        assert!(claim_one(&mut tx, 2, 8).await?.is_none());
+        sqlx::query("UPDATE jobs SET status='done' WHERE id=5")
+            .execute(&mut *tx)
+            .await?;
+        assert_eq!(claim_one(&mut tx, 2, 8).await?.unwrap().id, 6);
+        tx.rollback().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn projection_waits_only_for_earlier_soc_dates_in_its_kb() -> anyhow::Result<()> {
+        let Some(url) = crate::test_db::url() else {
+            return Ok(());
+        };
+        let pool = PgPool::connect(&url).await?;
+        let mut tx = pool.begin().await?;
+        sqlx::raw_sql("CREATE TEMP TABLE jobs (LIKE public.jobs INCLUDING DEFAULTS) ON COMMIT DROP;
+          CREATE TEMP TABLE documents (id uuid,kb_id text,external_key text) ON COMMIT DROP;
+          INSERT INTO documents VALUES(gen_random_uuid(),'one','statements:soorin-soc-v2:fixture');
+          INSERT INTO jobs(id,kind,status,locked_at,payload) SELECT 1,'resolve_time','running',now(),jsonb_build_object('document_id',id) FROM documents;
+          INSERT INTO jobs(id,kind,payload) VALUES(2,'materialize_typed',jsonb_build_object('kb_id','one')),
+          (3,'materialize_typed',jsonb_build_object('kb_id','two'))").execute(&mut *tx).await?;
+        assert_eq!(claim_one(&mut tx, 1, 8).await?.unwrap().id, 3);
+        assert!(claim_one(&mut tx, 1, 8).await?.is_none());
+        sqlx::query("UPDATE jobs SET locked_at=now()+interval '1 ms' WHERE id=1")
+            .execute(&mut *tx)
+            .await?;
+        assert_eq!(claim_one(&mut tx, 1, 8).await?.unwrap().id, 2);
         tx.rollback().await?;
         Ok(())
     }

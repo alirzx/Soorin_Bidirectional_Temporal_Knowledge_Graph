@@ -5,11 +5,14 @@ use sqlx::PgPool;
 use utopia_core::models::EntityType;
 use uuid::Uuid;
 
-fn vocabulary() -> Value {
-    serde_json::from_str(include_str!(
-        "../../../soorin/ontology/soc_ontology_v1.yaml"
-    ))
-    .expect("reviewed SOC ontology must be valid JSON")
+fn vocabulary() -> &'static Value {
+    static VOCABULARY: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    VOCABULARY.get_or_init(|| {
+        serde_json::from_str(include_str!(
+            "../../../soorin/ontology/soc_ontology_v1.yaml"
+        ))
+        .expect("reviewed SOC ontology must be valid JSON")
+    })
 }
 
 fn token(value: &str) -> String {
@@ -32,7 +35,7 @@ fn installed(classes: &[EntityType], spec: &Value) -> bool {
 pub async fn types(pool: &PgPool, kb_id: Uuid) -> anyhow::Result<bool> {
     let classes = utopia_store::graph::entity_types(pool, kb_id).await?;
     let spec = vocabulary();
-    if !installed(&classes, &spec) {
+    if !installed(&classes, spec) {
         return Ok(false);
     }
     let snapshot = utopia_store::type_bindings::class_snapshot(pool, kb_id).await?;
@@ -81,7 +84,7 @@ pub async fn types(pool: &PgPool, kb_id: Uuid) -> anyhow::Result<bool> {
 pub async fn phrases(pool: &PgPool, kb_id: Uuid) -> anyhow::Result<bool> {
     let classes = utopia_store::graph::entity_types(pool, kb_id).await?;
     let spec = vocabulary();
-    if !installed(&classes, &spec) {
+    if !installed(&classes, spec) {
         return Ok(false);
     }
     let props = utopia_store::ontology::relation_type_views(pool, kb_id).await?;
