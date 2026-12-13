@@ -126,3 +126,7 @@ refresh when this setting changes. The Privacy Gateway retains its separate
 are buffered and decoded, not raw-provider streamed. No privacy boundary is
 relaxed by selecting a longer workspace timeout. Real provider/gateway timeout,
 tool continuation and citation behavior remain unverified here.
+
+## V2 measured runtime and deployment policy
+
+Keep the existing pinned embedding and reranker image and caches. NER is disabled for Server 55 V2; its QA activation is not a production requirement. Keep four embedding attempts and 30,000 ms wall budget. Provider failures retain their reservation; version-changed completion must not publish stale vectors. The historical 5K run recorded 3,226 stored and 1,774 reused current vectors, with 11 historical unfinished reservations subsequently addressed in source. Final-candidate runtime verification remains open. See [V2 report](STRUCTURAL_PIPELINE_EFFICIENCY_V2.md).

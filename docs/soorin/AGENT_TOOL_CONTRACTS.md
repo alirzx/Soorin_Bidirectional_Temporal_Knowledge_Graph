@@ -125,6 +125,10 @@ A Search hit's document and chunk give its retrieval provenance. Search rank and
 
 The SOC Planner receives collision-free session handles, bounded excerpts, ranks and returned retrieval metadata. Historical Search results retain their time axis and cannot establish a current pivot. SOC rejects future, stale, conflicting and truncated graph linkage. Only model-visible graph facts are eligible for final structured citations. Citation scope and provenance checks leave semantic judgment to analyst review.
 
-## Local V2 candidate
+## V2 implementation checkpoint
 
 Use the document version, evidence IDs and field paths in the anchor manifest for generated field support. Do not require a separate graph node for each field. Directional observations, explicit lifecycle entities and historical citations remain distinct. NER values remain review proposals. See the [qualification report](STRUCTURAL_PIPELINE_EFFICIENCY_V2.md).
+
+## Recon V2 consumption guidance
+
+The five SOC tools are `resolve_entity` (issued seed/candidate or authorized Case root), `get_entity_context` (verified UUID and optional at/as_of), `search_history` (bounded query and optional as_of), `get_timeline` (verified UUID, bounded since/until, optional predicate/as_of) and `get_neighbors` (verified UUID, optional predicate/object_type and temporal filters). SOC controls scope, allowed pivots and budget; never fabricate identifiers or credentials. Start with existing preflight, resolve exact identity, read context, then choose a bounded tool for a specific remaining gap. Search candidates are not facts or authority; only the runtime's verified current-context linkage may resolve a candidate. Historical hits cannot authorize a current pivot. Use the actual observed predicate and direction, including destination_address only where installed. Cite model-visible eligible KB/fact pairs; use current document version and evidence manifest references when exposed, without requiring standalone evidence nodes or inventing unavailable fields. Distinguish observation, attributed decision, inference and hypothesis. Report coverage, conflicts and stop reason; empty, pending or failed reads never establish absence. NER is off on Server 55. See [V2 report](STRUCTURAL_PIPELINE_EFFICIENCY_V2.md).

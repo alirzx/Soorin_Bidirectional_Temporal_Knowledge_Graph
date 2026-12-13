@@ -116,3 +116,23 @@ flowchart TD
 ~~~
 
 See [the graph quality engineering report](SOC_GRAPH_QUALITY_SEARCH_V1.md), [testing and evaluation](TESTING_AND_EVALUATION.md), and [the preserve-mode deployment runbook](SERVER55_GRAPH_QUALITY_RELEASE_RUNBOOK.md).
+
+## V2 curated projection workflow
+
+```mermaid
+flowchart TD
+  A[Authorized curated event] --> B[Bounded normalizer]
+  B --> C[Durable receipt and occurrence identity]
+  C --> D[Versioned chunk and evidence manifest]
+  D --> E[Open statements and exact bindings]
+  E --> F{Eligible first version and known signatures?}
+  F -->|Yes| G[Incremental typed projection]
+  F -->|No| H[Full alignment and materialization]
+  G --> I[Commit and wake receipt]
+  H --> I
+  I --> J[Current-version proof and bound receipt]
+  D --> K[Independent semantic work]
+  K --> L[Scoped vector reuse or inference]
+```
+
+Generated field evidence is retained in the manifest, not an independent node. Explicit evidence retains its own identity. Revisions retain their own citation lineage even when a statement is unchanged. The append path uses the KB projection lock and falls back for revisions, rules or unknown bindings. No graph-ready claim is made from admission or an embedding alone. Directional source and destination predicates are independent. See [V2 report](STRUCTURAL_PIPELINE_EFFICIENCY_V2.md).

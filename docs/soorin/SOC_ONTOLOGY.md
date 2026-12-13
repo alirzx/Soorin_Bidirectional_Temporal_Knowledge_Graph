@@ -74,6 +74,10 @@ exists, the ticket remains an entity and an explicit normalization warning retai
 the unmappable association for review. Correlation, MITRE mapping and case links
 are attributed assertions; they do not become independently observed facts.
 
-## Local V2 candidate
+## V2 implementation checkpoint
 
 For the candidate, add --destination-v2 to the importer preview to compare the additional destination_address signature. The V1 vocabulary remains available without the option. Explicit evidence entities keep independent identity. Generated field metadata lives on the versioned occurrence. See the [qualification report](STRUCTURAL_PIPELINE_EFFICIENCY_V2.md).
+
+## V2 representation and extension
+
+The base schema remains 17 entity and 15 relation types. The optional create-only destination extension adds `destination_address` for observed destination IPs, not host ownership. Preview the importer with `--destination-v2` and inspect conflicts before applying to the authorized KB. Existing KBs without the extension retain open destination facts. Generated field-support evidence is attached to the versioned occurrence manifest rather than materialized as a separate node. Explicit evidence entities and historical graph history remain intact. In the paired 16-occurrence control, 72 generated evidence nodes were avoided; stored identities fell from 126 to 54 and directed rows from 240 to 112. These are fixture measurements, not schema deletions or a bulk database compaction. Preserve source, destination, actor, affected asset, MITRE references, rule version, Case membership and scope. See [V2 report](STRUCTURAL_PIPELINE_EFFICIENCY_V2.md).

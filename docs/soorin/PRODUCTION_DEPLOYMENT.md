@@ -120,3 +120,7 @@ Production examples remain placeholders, not qualified image digests or usable
 secrets. Optional Star History requires an authorized repository `METRICS_TOKEN`
 secret; its absence is independent of application CI/runtime readiness. No token
 or workflow permission was fabricated or weakened.
+
+## Current V2 source release
+
+The retained immutable-registry examples above are historical compatibility instructions, not the next Server 55 rollout. Use [SOURCE_DEPLOYMENT.md](SOURCE_DEPLOYMENT.md) for the isolated source topology, schema 114, app-only replacement, NER off, matched backup and rollback. V2 writes compact representations that an older binary may not validate despite identical schema. Qualify restore and forward-fix options before resuming producers.

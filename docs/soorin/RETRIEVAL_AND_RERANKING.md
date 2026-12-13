@@ -167,6 +167,10 @@ expiration. HTTP 503, invalid scores and egress rejection have separate
 categories. Neither log stream records query text, document text, raw
 provider bodies, or credentials. See [Server 55 model rollout](SERVER55_PRODUCTION_RELEASE.md).
 
-## Local V2 candidate
+## V2 implementation checkpoint
 
 The V2 evidence attachment profile retains full field manifests in the lexical corpus. Reranking only scores authorized candidates. Exact identity resolution and historical qualification remain independent of model score. See the [qualification report](STRUCTURAL_PIPELINE_EFFICIENCY_V2.md).
+
+## V2 retrieval measurements and constraints
+
+In the isolated 12-query ranking pilot both cosine and cross-encoder achieved Recall@4 1.0; MRR improved from 0.9167 to 1.0 and nDCG from 0.9385 to 1.0. Batch 8/window 48 took 16.155 s; batch 16/window 48 took 19.247 s. The separate legacy benchmark timed out at a 55 s client limit. Do not equate this pilot with historical-query correctness or tune production deadlines from it alone. The real-model 5K wave completed 25 concurrent search probes. Preserve authorized filtering, explicit fallback metadata, exact identity authority and independent temporal context. NER is disabled in the upcoming deployment. See [V2 qualification](STRUCTURAL_PIPELINE_EFFICIENCY_V2.md).

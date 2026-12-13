@@ -86,3 +86,7 @@ V1 baseline adds a read-only exact authority resolver alongside context, and a l
 ## Derived knowledge and runtime qualification
 
 The [derived record profiles](SOC_DERIVED_RECORDS_V1.md) reuse native admission, identity and materialization. Receipt binding checks the exact normalized document version. Case parts converge independently; completeness is not an atomic read guarantee. Historical Recon must retain provenance and workspace scope. The next release requires inference qualification for all three isolated model roles and persisted temporal acceptance before activation.
+
+## V2 runtime checkpoint
+
+V2 reuses two application-owned normalizer slots and the existing job infrastructure. Eligible first-version curated documents can append typed facts under the same KB lock as full materialization. Versioned evidence manifests replace generated evidence nodes; the source payload and citations are preserved. Semantic work retains independent budget and readiness. For the next Server 55 window the app alone is rebuilt; PostgreSQL, proxy, embedding and reranker stay in place, NER stays off. Schema 114 and migration 10013 remain unchanged. See [canonical deployment](SOURCE_DEPLOYMENT.md) and [measured V2 qualification](STRUCTURAL_PIPELINE_EFFICIENCY_V2.md).

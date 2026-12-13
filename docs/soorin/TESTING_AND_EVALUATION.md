@@ -56,3 +56,7 @@ Read-scope MCP exposes the eleven names in `mcp.rs::EXPOSED`. The existing
 KB editor role both permit it. It is not included in read-only investigation PATs.
 A 401 without a proven valid PAT remains an authentication result, not evidence
 of a broken MCP server.
+
+## V2 reproducible qualification registry
+
+Use [the V2 report](STRUCTURAL_PIPELINE_EFFICIENCY_V2.md) as the current evidence register. The deterministic mixed generator is `soorin.ops.pipeline_corpus` (seed 23517, held-out seed 86023); the native ignored HTTP test is `structural_pipeline_http`. The real-model 5K corpus hash is recorded in that report. Keep mock diagnostic, actual HTTP model, database, SOC integration and full product acceptance separate. Historical 16-row controls used matched resources; the one-hour 5K wave used four native worker slots and two scopes. Preserve private raw evidence outside Git, including `/tmp/ke2` and any database dump. New runs must use fresh disposable databases and distinct result paths. The final ledger patch, legacy reranker timeout, actual SOC HTTP harness and full product E2E require confirmation; CI success does not replace these gates.

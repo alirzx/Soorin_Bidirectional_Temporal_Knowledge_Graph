@@ -23,9 +23,25 @@ Security knowledge rarely lives in one place. SIEM events, notable alerts, inves
 
 Built on the [Utopia graph foundation](README.upstream.md), Soorin adds SOC-oriented data contracts, a reviewed security ontology, deterministic normalization, durable identity resolution, bitemporal knowledge, and agent-accessible retrieval.
 
-The [V2 qualification report](docs/soorin/STRUCTURAL_PIPELINE_EFFICIENCY_V2.md) tracks the local structural efficiency candidate and rollout gates.
+The [V2 qualification report](docs/soorin/STRUCTURAL_PIPELINE_EFFICIENCY_V2.md) records the merged structural efficiency release, measured synthetic workload and remaining qualification gates.
 
 The [graph construction guide](docs/soorin/SOC_GRAPH_CONSTRUCTION_AND_RELATION_SEMANTICS.md) traces original source fields to persisted facts, temporal search, and the Graph Workspace.
+
+## V2 engineering checkpoint
+
+Implementation merged through PR #4 at `228e9a9c`; all seven feature CI jobs passed. The reported Server 55 deployment is still V1. V2 introduces manifest-backed generated evidence, typed destination IP extension, reusable bounded normalization and guarded incremental projection. Existing historical nodes are not destructively rewritten.
+
+| Controlled 16-occurrence comparison | Reproduced V1 | V2 append experiment |
+|---|---:|---:|
+| Stored entities | 126 | 54 |
+| Live directed rows | 240 | 112 |
+| Facts including inactive | 647 | 300 |
+| Jobs per occurrence | 8.31 | 5.31 |
+| Full typed jobs | 20 | 4 |
+| SQL calls per occurrence | 857.19 | 511.13 |
+| Receipt p95 | 937 ms | 640 ms |
+
+A separate real-model synthetic wave sustained 5,000 arrivals/hour for one hour, verified 5,000 current roots and bound 5,023 receipts, with zero failed or outstanding jobs. Receipt p50/p95/p99 were 494/2,001/6,531 ms. This wave predates the final ledger patch; it is not production acceptance or investigation throughput. The [full qualification report](docs/soorin/STRUCTURAL_PIPELINE_EFFICIENCY_V2.md) records the corpus, measurement boundaries and outstanding gates.
 
 ## Core capabilities
 
@@ -54,19 +70,22 @@ flowchart TB
     end
     subgraph A["02 · Governed admission — Rust API + Python adapters"]
         direction LR
-        N["Profile validation and normalization"]
+        N["Bounded reusable normalizer slots"]
         AUTH["Source authority / tenant / KB scope"]
         Q["Durable receipts and jobs"]
-        N --> AUTH --> Q
+        AUTH --> N --> Q
     end
     subgraph G["03 · Bitemporal knowledge engine"]
         direction LR
         ID["Durable identity and aliases"]
         ST["Versioned Statements"]
         ON["Reviewed SOC ontology"]
-        F["Typed facts / evidence / provenance"]
+        F["Incremental typed projection or full fallback"]
+        EV["Versioned evidence manifest / citations"]
         ID --> ST --> F
         ON --> F
+        ST --> EV
+        EV --> F
     end
     subgraph S["04 · Persistent state"]
         direction LR
@@ -94,6 +113,7 @@ flowchart TB
     CAN --> AUTH
     Q --> ID
     F --> PG
+    EV --> PG
     PG --> V
     PG --> L
     PG --> EX
@@ -109,12 +129,12 @@ flowchart TB
     classDef state fill:#f0ebff,stroke:#7964b3,color:#39275e
     classDef reader fill:#fff3df,stroke:#b98738,color:#604319
     class SIEM,TRI,CASE,CAN producer
-    class N,AUTH,Q,ID,ST,ON,F engine
+    class N,AUTH,Q,ID,ST,ON,F,EV engine
     class PG,V,L state
     class EX,HY,CT,REST,UI,RECON reader
 ```
 
-PostgreSQL is authoritative for graph history; Tantivy is a rebuildable current lexical index, and pgvector supports semantic recall. Valid time describes the observed world; knowledge time describes when a fact became recorded knowledge. Exact identity uses governed source authority, not vector similarity. Curated SOC admission uses the reviewed ontology (17 entity types and 15 relation types); it does not automatically promote model proposals into trusted identities.
+PostgreSQL is authoritative for graph history; Tantivy is a rebuildable current lexical index, and pgvector supports semantic recall. Valid time describes the observed world; knowledge time describes when a fact became recorded knowledge. Exact identity uses governed source authority, not vector similarity. Curated SOC admission uses the reviewed ontology (17 entity types and 15 base relation types; an optional reviewed destination extension adds one relation); it does not automatically promote model proposals into trusted identities.
 
 ### Runtime and deployment topology
 
@@ -133,7 +153,7 @@ flowchart LR
         subgraph CPU["Private model-role network · shared CPU image"]
             E["Embedding · BGE-M3"]
             R["Reranker · BGE v2-M3"]
-            N["NER · cybersecurity · opt-in"]
+            N["NER · optional; OFF for Server 55 V2"]
             E --> EC[("Embedding cache")]
             R --> RC[("Reranker cache")]
             N --> NC[("NER cache")]
@@ -168,10 +188,17 @@ sequenceDiagram
     A-->>P: Canonical event and validation
     P->>A: Ingest approved record
     A-->>P: Durable receipt
-    A->>J: Queue materialization
-    J->>G: Link identities and bind evidence
+    A->>J: Queue durable processing
+    J->>G: Resolve identities and retain versioned evidence
+    alt Known bindings, eligible first version
+        J->>G: Incremental typed projection
+    else Revision, unknown bindings or rules
+        J->>G: Full materialization
+    end
+    J-->>A: Wake receipt after committed projection
     P->>A: Check receipt status
     A-->>P: Bound or explicit processing state
+    Note over J,G: Semantic embedding is independently scheduled
     R->>A: Search, resolve, or request context
     A->>G: Retrieve scoped facts and evidence
     A-->>R: Results with provenance and citations
@@ -235,7 +262,7 @@ Decisions are attributed claims, not verified ground truth. Full rationale, find
 
 The repository separates application, model-runtime, and database concerns and provides distinct configurations for development and controlled deployment. Model artifacts, secrets, persistent volumes, and service access are managed outside the source tree.
 
-Build from a reviewed source revision with isolated CPU embedding, reranking and opt-in NER. Use preserve mode for existing installations, retain state volumes and caches, reuse compatible model images, and qualify inference before activating new pipelines. [Source deployment and rollback](docs/soorin/SOURCE_DEPLOYMENT.md)
+Build from a reviewed source revision with isolated CPU embedding and reranking. For the next Server 55 release keep NER off and preview scopes empty; preserve its cache. Use preserve mode for existing installations, retain state volumes and caches, reuse compatible model images, and qualify inference before activating new pipelines. [Source deployment and rollback](docs/soorin/SOURCE_DEPLOYMENT.md)
 
 Start with [Local Development](docs/soorin/LOCAL_DEVELOPMENT.md) for an engineering environment or [Deployment & Operations](docs/soorin/PRODUCTION_DEPLOYMENT.md) for the documented deployment, configuration, security, backup, and recovery requirements.
 
