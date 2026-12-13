@@ -73,3 +73,7 @@ SplunkNotable is not a valid `tracked_by_ticket` subject. If no allowed subject
 exists, the ticket remains an entity and an explicit normalization warning retains
 the unmappable association for review. Correlation, MITRE mapping and case links
 are attributed assertions; they do not become independently observed facts.
+
+## Local V2 candidate
+
+For the candidate, add --destination-v2 to the importer preview to compare the additional destination_address signature. The V1 vocabulary remains available without the option. Explicit evidence entities keep independent identity. Generated field metadata lives on the versioned occurrence. See the [qualification report](STRUCTURAL_PIPELINE_EFFICIENCY_V2.md).

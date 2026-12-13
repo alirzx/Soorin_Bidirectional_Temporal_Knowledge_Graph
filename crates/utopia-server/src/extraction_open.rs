@@ -1186,13 +1186,16 @@ pub(crate) async fn run_open(
         serde_json::json!({ "document_id": document_id }),
     )
     .await?;
-    // 新出现的类别词绑到类（0044 对齐第一片）：库级，同库排着就不重复
-    utopia_store::jobs::enqueue_unless_queued(
-        pool,
-        "align_types",
-        serde_json::json!({ "kb_id": kb_id }),
-    )
-    .await?;
+    // Curated alignment is part of the durable resolve_time job. A retry
+    // must recheck the document even when all dates were resolved previously.
+    if !(pushed && crate::soc_embedding::curated(doc)) {
+        utopia_store::jobs::enqueue_unless_queued(
+            pool,
+            "align_types",
+            serde_json::json!({ "kb_id": kb_id }),
+        )
+        .await?;
+    }
     // 队列里多了东西才叫醒人：Review 的计数与对话里那张确认卡都靠这一声
     if pending_count > 0 {
         tracing::info!(%document_id, pending_count, "记忆抽出的陈述进了待确认队列");

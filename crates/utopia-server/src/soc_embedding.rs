@@ -259,13 +259,27 @@ pub(crate) async fn run_with_limits(
     // A disconnected request can still consume CPU. Never refund a timeout
     // or an abandoned lease. A stale completion cannot publish any vector.
     let elapsed = start.elapsed().as_millis() as i64;
+    // Only a completed provider success proves the remaining reservation
+    // unused. A transport error can leave remote inference running.
+    let mut result = result.context("soc_embedding_timeout").and_then(|v| v);
+    let mut tx = pool.begin().await?;
+    if result.is_ok() {
+        let valid:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM documents d JOIN chunks c ON c.document_id=d.id
+        WHERE d.id=$1 AND d.sha256=$2 AND d.deleted_at IS NULL AND c.id=$3 AND c.doc_version=$4
+         AND c.superseded_at IS NULL AND c.doc_version=(SELECT max(version) FROM document_versions WHERE document_id=d.id) FOR SHARE OF d)")
+        .bind(doc.id).bind(&doc.sha256).bind(chunk).bind(version).fetch_one(&mut *tx).await?;
+        // A revision can land during inference. Finalize only our own
+        // reservation and keep its full charge, even on a stale response.
+        // Returning before commit would leave an orphaned running row.
+        if !valid {
+            result = Err(anyhow::anyhow!("soc_embedding_version_changed"));
+        }
+    }
     let refund = if result.is_ok() {
         (reserved - elapsed.max(1)).max(0)
     } else {
         0
     };
-    let result = result.context("soc_embedding_timeout").and_then(|v| v);
-    let mut tx = pool.begin().await?;
     let ok=sqlx::query("UPDATE soorin_soc_embedding_work SET charged_ms=charged_ms-$4,lease=NULL,expires_at=NULL,outcome=$5
         WHERE document_id=$1 AND version=$2 AND lease=$3 AND expires_at>clock_timestamp()")
         .bind(doc.id).bind(version).bind(lease).bind(refund).bind(if result.is_ok(){"stored"}else{"failed"}).execute(&mut *tx).await?;
@@ -283,11 +297,6 @@ pub(crate) async fn run_with_limits(
             return Err(e);
         }
     };
-    let valid:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM documents d JOIN chunks c ON c.document_id=d.id
-        WHERE d.id=$1 AND d.sha256=$2 AND d.deleted_at IS NULL AND c.id=$3 AND c.doc_version=$4
-         AND c.superseded_at IS NULL AND c.doc_version=(SELECT max(version) FROM document_versions WHERE document_id=d.id) FOR SHARE OF d)")
-        .bind(doc.id).bind(&doc.sha256).bind(chunk).bind(version).fetch_one(&mut *tx).await?;
-    ensure!(valid, "soc_embedding_version_changed");
     let items = [(*chunk, vector)];
     vectors::write_tx(&mut tx, &items, settings).await?;
     tx.commit().await?;

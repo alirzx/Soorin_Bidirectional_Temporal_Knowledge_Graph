@@ -144,125 +144,77 @@ pub async fn try_materialize(pool: &PgPool, kb_id: Uuid) -> AppResult<Option<Out
     ))
 }
 
-async fn materialize_in_tx(
+/// Append a first-version SOC document when it cannot retire any existing
+/// projection. Use the same KB lock, source, qualifier, date and reconciliation
+/// logic as a full rebuild. Return None to request durable full processing.
+pub async fn try_append_soc(pool: &PgPool, kb_id: Uuid, doc: Uuid) -> AppResult<Option<Outcome>> {
+    let mut tx = pool.begin().await?;
+    if !sqlx::query_scalar::<_, bool>(
+        "SELECT pg_try_advisory_xact_lock(hashtext('typed_materialize'),hashtext($1))",
+    )
+    .bind(kb_id.to_string())
+    .fetch_one(&mut *tx)
+    .await?
+    {
+        return Ok(None);
+    }
+    let fresh = sqlx::query_scalar::<_, Uuid>(
+        "SELECT d.id FROM documents d WHERE d.id=$1 AND d.kb_id=$2 AND d.deleted_at IS NULL
+           AND d.external_key LIKE 'statements:soorin-soc-v2:%' AND d.graph_status='done'
+           AND (SELECT max(version) FROM document_versions WHERE document_id=d.id)=1
+           AND NOT EXISTS(SELECT FROM implication_rules WHERE kb_id=$2)
+           FOR SHARE",
+    )
+    .bind(doc)
+    .bind(kb_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if fresh.is_none() {
+        return Ok(None);
+    }
+    let inputs: Vec<(Uuid, bool)> = sqlx::query_as(
+        "SELECT f.id, f.invalidated_at IS NULL AND e.doc_version IS NOT DISTINCT FROM 1 AND
+            NOT EXISTS(SELECT FROM typed_fact_sources WHERE statement_id=f.id)
+            AND NOT EXISTS(SELECT FROM fact_evidence other WHERE other.fact_id=f.id
+                           AND other.document_id IS DISTINCT FROM $1)
+         FROM fact_evidence e JOIN facts f ON f.id=e.fact_id
+         WHERE e.document_id=$1 AND f.kb_id=$2 AND f.layer='open'",
+    )
+    .bind(doc)
+    .bind(kb_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    if inputs.is_empty() || inputs.iter().any(|(_, fresh)| !fresh) {
+        return Ok(None);
+    }
+    let ids: Vec<_> = inputs.into_iter().map(|(id, _)| id).collect();
+    let mut written = Vec::new();
+    let (added, merged) = project_due(&mut tx, kb_id, Some(&ids), &mut written).await?;
+    if !written.is_empty() {
+        sync_typed_attestation(&mut *tx, kb_id, Some(&written)).await?;
+    }
+    tx.commit().await?;
+    Ok(Some(
+        reconcile_written(
+            pool,
+            kb_id,
+            Outcome {
+                added,
+                merged,
+                ..Default::default()
+            },
+            &written,
+        )
+        .await?,
+    ))
+}
+
+async fn project_due(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     kb_id: Uuid,
-) -> AppResult<(Outcome, Vec<Uuid>)> {
-    // 这一轮写下的行（新建的和并入的），提交后对账
-    let mut written: Vec<Uuid> = Vec::new();
-    // 0. 起止同值的物化状态行（#966 之前照抄一刻写下的）任何时刻都不成立：作废，它的陈述
-    //    在第 3 步按绑定说的读法重算——「那天加入」与「自那天起」重新落成一段从那天起的状态。
-    //    只认照抄来的：它有一条来源陈述两端正是这一刻（类型化行看 typed_fact_sources，隐含行
-    //    看 implied_fact_sources）。人改成起止相等的行也带着 from_statement_id、implied 和
-    //    来源链接（#967、#911），看上去和算出来的一样，但它的来源陈述不是这一刻，不碰：
-    //    不变量从此挡住新的，旧的由人自己改。排在第 1 步之前：那一刻的陈述在绑定说出读法
-    //    之前不算来源，第 1 步会先删掉这条链接。只碰算出来的行（from_statement_id 或
-    //    implied，与第 2 步同一条守卫）：人手写的行并进一条陈述之后也有来源链接，它不是算的
-    let emptied = sqlx::query(
-        "UPDATE facts t
-            SET invalidated_at = now()
-          WHERE t.kb_id = $1 AND t.layer = 'typed' AND t.invalidated_at IS NULL
-            AND t.valid_from IS NOT NULL AND t.valid_to = t.valid_from
-            AND (t.from_statement_id IS NOT NULL OR t.implied)
-            AND EXISTS (SELECT 1 FROM relation_types r
-                         WHERE r.id = t.predicate_id AND r.temporal = 'state')
-            AND EXISTS (SELECT 1 FROM facts s
-                         WHERE s.valid_from = t.valid_from AND s.valid_to = t.valid_from
-                           AND (s.id IN (SELECT ts.statement_id FROM typed_fact_sources ts
-                                          WHERE ts.fact_id = t.id)
-                             OR s.id IN (SELECT i.statement_id FROM implied_fact_sources i
-                                          WHERE i.fact_id = t.id)))",
-    )
-    .bind(kb_id)
-    .execute(&mut **tx)
-    .await?
-    .rows_affected();
-
-    // 1. 删不再成立的来源：陈述死了、行死了、签名没绑着、属性或方向变了、陈述带了 mood
-    sqlx::query(&format!(
-        "DELETE FROM typed_fact_sources src
-          USING facts t
-          WHERE src.fact_id = t.id AND t.kb_id = $1
-            AND NOT EXISTS (
-                SELECT 1
-                  FROM facts s
-                  JOIN entities se ON se.id = s.subject_id
-             LEFT JOIN entities oe ON oe.id = s.object_id
-                  JOIN phrase_bindings b ON {MATCH}
-                 WHERE s.id = src.statement_id
-                   AND s.invalidated_at IS NULL
-                   AND t.invalidated_at IS NULL
-                   AND b.status = 'bound'
-                   AND b.relation_type_id = t.predicate_id
-                   AND ((b.direction = 'forward' AND t.subject_id = s.subject_id)
-                     OR (b.direction = 'reverse' AND t.subject_id = s.object_id))
-                   AND NOT EXISTS (SELECT 1 FROM statement_qualifiers q
-                                    WHERE q.fact_id = s.id AND q.role = 'mood')
-                   AND NOT {MOMENT_UNREAD})"
-    ))
-    .bind(kb_id)
-    .execute(&mut **tx)
-    .await?;
-
-    // A curated event can be projected before its structured time is resolved.
-    // Replace that generated undated projection through the normal retirement
-    // path. Explicitly corrected, human-authored and already dated rows retain
-    // their authority.
-    sqlx::query(
-        "DELETE FROM typed_fact_sources src
-          USING facts t, facts s, relation_types r
-          WHERE src.fact_id = t.id AND src.statement_id = s.id
-            AND t.kb_id = $1 AND s.kb_id = t.kb_id AND r.kb_id = t.kb_id
-            AND r.id = t.predicate_id AND r.temporal = 'event'
-            AND t.from_statement_id IS NOT NULL AND t.supersedes IS NULL
-            AND t.valid_from IS NULL AND s.valid_from IS NOT NULL AND s.valid_from_grade = 'A'
-            AND EXISTS (SELECT 1 FROM fact_evidence fe
-                        JOIN documents d ON d.id = fe.document_id AND d.kb_id = s.kb_id
-                        WHERE fe.fact_id = s.id AND d.external_key LIKE 'statements:soorin-soc-v%:%')",
-    )
-    .bind(kb_id)
-    .execute(&mut **tx)
-    .await?;
-
-    // 1b. 隐含行的来源：规则不再批准、触发它的陈述死了或换了签名、实体没了或换了类别词，
-    //     来源就删；与 1 同一条规矩，只是来源表是另一张（implied_fact_sources）
-    sqlx::query(&format!(
-        "DELETE FROM implied_fact_sources i
-          USING implication_rules r
-          WHERE i.rule_id = r.id AND r.kb_id = $1
-            AND (r.status <> 'approved'
-                 OR (i.statement_id IS NOT NULL AND NOT EXISTS (
-                        SELECT 1 FROM facts s
-                          JOIN entities se ON se.id = s.subject_id
-                     LEFT JOIN entities oe ON oe.id = s.object_id
-                         WHERE s.id = i.statement_id AND s.layer = 'open' AND s.invalidated_at IS NULL
-                           AND r.trigger = 'phrase' AND {RULE_MATCH}))
-                 OR (i.entity_id IS NOT NULL AND NOT EXISTS (
-                        SELECT 1 FROM entities e
-                         WHERE e.id = i.entity_id AND e.merged_into IS NULL
-                           AND r.trigger = 'kind_word' AND {KIND} = r.phrase)))",
-        RULE_MATCH = crate::implication_rules::RULE_MATCH,
-        KIND = kind_word_sql("e.specific_type"),
-    ))
-    .bind(kb_id)
-    .execute(&mut **tx)
-    .await?;
-
-    // 2. 作废来源全空的类型化行：只动算出来的行（带 from_statement_id 的、或规则算的），人写的不碰
-    let retired = sqlx::query(
-        "UPDATE facts t
-            SET invalidated_at = now()
-          WHERE t.kb_id = $1 AND t.layer = 'typed' AND t.invalidated_at IS NULL
-            AND (t.from_statement_id IS NOT NULL OR t.implied)
-            AND NOT EXISTS (SELECT 1 FROM typed_fact_sources src WHERE src.fact_id = t.id)
-            AND NOT EXISTS (SELECT 1 FROM implied_fact_sources i WHERE i.fact_id = t.id)",
-    )
-    .bind(kb_id)
-    .execute(&mut **tx)
-    .await?
-    .rows_affected();
-    let retired = retired + emptied;
-
+    only: Option<&[Uuid]>,
+    written: &mut Vec<Uuid>,
+) -> AppResult<(u64, u64)> {
     // 3. 该有而没有的（陈述, 绑定）对：陈述活着、签名绑着、没 mood、还没有活着的行以它为来源
     //    且谓词相同。reverse 只对两样东西之间的关系有意义（字面值当不了主语）
     let due: Vec<Due> = sqlx::query_as(&format!(
@@ -277,7 +229,7 @@ async fn materialize_in_tx(
            JOIN entities se ON se.id = s.subject_id
       LEFT JOIN entities oe ON oe.id = s.object_id
            JOIN phrase_bindings b ON {MATCH}
-          WHERE s.kb_id = $1 AND s.layer = 'open' AND s.invalidated_at IS NULL
+          WHERE s.kb_id = $1 AND ($2::uuid[] IS NULL OR s.id=ANY($2)) AND s.layer = 'open' AND s.invalidated_at IS NULL
             AND b.status = 'bound'
             AND (b.direction = 'forward' OR s.object_id IS NOT NULL)
             AND NOT {MOMENT_UNREAD}
@@ -293,6 +245,7 @@ async fn materialize_in_tx(
           ORDER BY s.id"
     ))
     .bind(kb_id)
+    .bind(only)
     .fetch_all(&mut **tx)
     .await?;
 
@@ -433,6 +386,150 @@ async fn materialize_in_tx(
         .execute(&mut **tx)
         .await?;
     }
+    Ok((added, merged))
+}
+
+async fn materialize_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    kb_id: Uuid,
+) -> AppResult<(Outcome, Vec<Uuid>)> {
+    // 这一轮写下的行（新建的和并入的），提交后对账
+    let mut written: Vec<Uuid> = Vec::new();
+    // 0. 起止同值的物化状态行（#966 之前照抄一刻写下的）任何时刻都不成立：作废，它的陈述
+    //    在第 3 步按绑定说的读法重算——「那天加入」与「自那天起」重新落成一段从那天起的状态。
+    //    只认照抄来的：它有一条来源陈述两端正是这一刻（类型化行看 typed_fact_sources，隐含行
+    //    看 implied_fact_sources）。人改成起止相等的行也带着 from_statement_id、implied 和
+    //    来源链接（#967、#911），看上去和算出来的一样，但它的来源陈述不是这一刻，不碰：
+    //    不变量从此挡住新的，旧的由人自己改。排在第 1 步之前：那一刻的陈述在绑定说出读法
+    //    之前不算来源，第 1 步会先删掉这条链接。只碰算出来的行（from_statement_id 或
+    //    implied，与第 2 步同一条守卫）：人手写的行并进一条陈述之后也有来源链接，它不是算的
+    let emptied = sqlx::query(
+        "UPDATE facts t
+            SET invalidated_at = now()
+          WHERE t.kb_id = $1 AND t.layer = 'typed' AND t.invalidated_at IS NULL
+            AND t.valid_from IS NOT NULL AND t.valid_to = t.valid_from
+            AND (t.from_statement_id IS NOT NULL OR t.implied)
+            AND EXISTS (SELECT 1 FROM relation_types r
+                         WHERE r.id = t.predicate_id AND r.temporal = 'state')
+            AND EXISTS (SELECT 1 FROM facts s
+                         WHERE s.valid_from = t.valid_from AND s.valid_to = t.valid_from
+                           AND (s.id IN (SELECT ts.statement_id FROM typed_fact_sources ts
+                                          WHERE ts.fact_id = t.id)
+                             OR s.id IN (SELECT i.statement_id FROM implied_fact_sources i
+                                          WHERE i.fact_id = t.id)))",
+    )
+    .bind(kb_id)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+
+    // 1. 删不再成立的来源：陈述死了、行死了、签名没绑着、属性或方向变了、陈述带了 mood
+    sqlx::query(&format!(
+        "DELETE FROM typed_fact_sources src
+          USING facts t
+          WHERE src.fact_id = t.id AND t.kb_id = $1
+            AND NOT EXISTS (
+                SELECT 1
+                  FROM facts s
+                  JOIN entities se ON se.id = s.subject_id
+             LEFT JOIN entities oe ON oe.id = s.object_id
+                  JOIN phrase_bindings b ON {MATCH}
+                 WHERE s.id = src.statement_id
+                   AND s.invalidated_at IS NULL
+                   AND t.invalidated_at IS NULL
+                   AND b.status = 'bound'
+                   AND b.relation_type_id = t.predicate_id
+                   AND ((b.direction = 'forward' AND t.subject_id = s.subject_id)
+                     OR (b.direction = 'reverse' AND t.subject_id = s.object_id))
+                   AND NOT EXISTS (SELECT 1 FROM statement_qualifiers q
+                                    WHERE q.fact_id = s.id AND q.role = 'mood')
+                   AND NOT {MOMENT_UNREAD})"
+    ))
+    .bind(kb_id)
+    .execute(&mut **tx)
+    .await?;
+
+    // A curated event can be projected before its structured time is resolved.
+    // Replace that generated undated projection through the normal retirement
+    // path. Explicitly corrected, human-authored and already dated rows retain
+    // their authority.
+    sqlx::query(
+        "DELETE FROM typed_fact_sources src
+          USING facts t, facts s, relation_types r
+          WHERE src.fact_id = t.id AND src.statement_id = s.id
+            AND t.kb_id = $1 AND s.kb_id = t.kb_id AND r.kb_id = t.kb_id
+            AND r.id = t.predicate_id AND r.temporal = 'event'
+            AND t.from_statement_id IS NOT NULL AND t.supersedes IS NULL
+            AND t.valid_from IS NULL AND s.valid_from IS NOT NULL AND s.valid_from_grade = 'A'
+            AND EXISTS (SELECT 1 FROM fact_evidence fe
+                        JOIN documents d ON d.id = fe.document_id AND d.kb_id = s.kb_id
+                        WHERE fe.fact_id = s.id AND d.external_key LIKE 'statements:soorin-soc-v%:%')",
+    )
+    .bind(kb_id)
+    .execute(&mut **tx)
+    .await?;
+
+    // 1b. 隐含行的来源：规则不再批准、触发它的陈述死了或换了签名、实体没了或换了类别词，
+    //     来源就删；与 1 同一条规矩，只是来源表是另一张（implied_fact_sources）
+    sqlx::query(&format!(
+        "DELETE FROM implied_fact_sources i
+          USING implication_rules r
+          WHERE i.rule_id = r.id AND r.kb_id = $1
+            AND (r.status <> 'approved'
+                 OR (i.statement_id IS NOT NULL AND NOT EXISTS (
+                        SELECT 1 FROM facts s
+                          JOIN entities se ON se.id = s.subject_id
+                     LEFT JOIN entities oe ON oe.id = s.object_id
+                         WHERE s.id = i.statement_id AND s.layer = 'open' AND s.invalidated_at IS NULL
+                           AND r.trigger = 'phrase' AND {RULE_MATCH}))
+                 OR (i.entity_id IS NOT NULL AND NOT EXISTS (
+                        SELECT 1 FROM entities e
+                         WHERE e.id = i.entity_id AND e.merged_into IS NULL
+                           AND r.trigger = 'kind_word' AND {KIND} = r.phrase)))",
+        RULE_MATCH = crate::implication_rules::RULE_MATCH,
+        KIND = kind_word_sql("e.specific_type"),
+    ))
+    .bind(kb_id)
+    .execute(&mut **tx)
+    .await?;
+
+    // 2. 作废来源全空的类型化行：只动算出来的行（带 from_statement_id 的、或规则算的），人写的不碰
+    let retired = sqlx::query(
+        "UPDATE facts t
+            SET invalidated_at = now()
+          WHERE t.kb_id = $1 AND t.layer = 'typed' AND t.invalidated_at IS NULL
+            AND (t.from_statement_id IS NOT NULL OR t.implied)
+            AND NOT EXISTS (SELECT 1 FROM typed_fact_sources src WHERE src.fact_id = t.id)
+            AND NOT EXISTS (SELECT 1 FROM implied_fact_sources i WHERE i.fact_id = t.id)",
+    )
+    .bind(kb_id)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    let retired = retired + emptied;
+
+    // A revision can reuse an unchanged open statement. It is not due for
+    // projection again, but its typed fact still needs the new citation. Copy
+    // only current, scoped evidence after retiring obsolete source links.
+    sqlx::query(
+        "INSERT INTO fact_evidence (fact_id,chunk_id,quote,document_id,doc_version,
+                                    proposed_predicate,quote_start,quote_end)
+         SELECT t.id,e.chunk_id,e.quote,d.id,e.doc_version,e.proposed_predicate,e.quote_start,e.quote_end
+         FROM documents d JOIN chunks c ON c.document_id=d.id AND c.kb_id=d.kb_id
+         JOIN fact_evidence e ON e.document_id=d.id AND e.chunk_id=c.id AND e.doc_version=c.doc_version
+         JOIN facts s ON s.id=e.fact_id AND s.kb_id=d.kb_id
+         JOIN typed_fact_sources src ON src.statement_id=s.id
+         JOIN facts t ON t.id=src.fact_id AND t.kb_id=d.kb_id
+         WHERE d.kb_id=$1 AND d.external_key LIKE 'statements:soorin-soc-v2:%'
+           AND d.deleted_at IS NULL AND c.superseded_at IS NULL
+           AND s.invalidated_at IS NULL AND t.invalidated_at IS NULL
+           AND s.layer='open' AND t.layer='typed'
+           AND e.doc_version=(SELECT max(version) FROM document_versions WHERE document_id=d.id)
+           AND NOT EXISTS(SELECT FROM fact_evidence old WHERE old.fact_id=t.id AND old.chunk_id=e.chunk_id)
+         ON CONFLICT DO NOTHING"
+    ).bind(kb_id).execute(&mut **tx).await?;
+
+    let (added, merged) = project_due(tx, kb_id, None, &mut written).await?;
     // 3a. 已批准的规则算隐含行（0044 决定 3 第五片）。读数只查缓存：缓存里没有的这一轮
     //     不算，`read_phrases` 填上之后再来。短语规则按陈述触发，类别词规则按实体触发
     let implied = imply_in_tx(tx, kb_id, &mut written).await?;
@@ -483,6 +580,7 @@ pub async fn sync_typed_attestation<'e>(
                    FROM (SELECT ts.fact_id, ts.statement_id
                            FROM typed_fact_sources ts
                            JOIN facts k ON k.id = ts.statement_id AND k.kb_id = $1
+                          WHERE ($2::uuid[] IS NULL OR ts.fact_id=ANY($2))
                          UNION ALL
                          -- 规则的来源按规则的库筛：类别词规则的来源是实体，没有陈述
                          SELECT i.fact_id, i.statement_id

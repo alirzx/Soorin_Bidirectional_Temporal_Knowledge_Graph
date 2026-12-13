@@ -32,7 +32,7 @@ class OntologyError(ValueError):
     pass
 
 
-def load_and_validate(path: Path) -> dict[str, Any]:
+def load_and_validate(path: Path, *, destination_v2: bool = False) -> dict[str, Any]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
@@ -48,6 +48,8 @@ def load_and_validate(path: Path) -> dict[str, Any]:
             f"ontology must declare exactly {EXPECTED_ENTITY_TYPES} entity types and "
             f"{EXPECTED_RELATION_TYPES} relation types"
         )
+    if destination_v2:
+        relations.append(json.loads(Path(__file__).with_name("destination_v2.json").read_text(encoding="utf-8")))
     entity_keys = _unique_keys(entities, "entity type")
     relation_keys = _unique_keys(relations, "relation type")
     by_relation = {item["key"]: item for item in relations}
@@ -298,8 +300,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--token-env", default="UTOPIA_ACCESS_TOKEN", help="Environment variable containing the bearer token")
     parser.add_argument("--prompt-token", action="store_true", help="Read the bearer token securely from the terminal")
     parser.add_argument("--apply", action="store_true", help="Apply after preview; omitted means dry-run")
+    parser.add_argument("--destination-v2", action="store_true", help="Extend v1 with the reviewed directional IP signature")
     args = parser.parse_args(argv)
-    ontology = load_and_validate(args.ontology)
+    ontology = load_and_validate(args.ontology, destination_v2=args.destination_v2)
     token = os.environ.get(args.token_env, "").strip()
     if not token and args.prompt_token:
         token = getpass.getpass("Utopia access token: ").strip()

@@ -78,6 +78,16 @@ class OntologyTests(unittest.TestCase):
         with self.assertRaisesRegex(OntologyError, "exactly 17"):
             load_and_validate_from_data(ontology)
 
+    def test_directional_upgrade_preserves_existing_vocabulary(self):
+        api = FakeApi()
+        importer = OntologyImporter("http://test", "kb-test", "token", api)
+        importer.apply(load_and_validate(ONTOLOGY))
+        extended = load_and_validate(ONTOLOGY, destination_v2=True)
+        self.assertEqual(importer.preview(extended).create_relation_types, ("destination_address",))
+        importer.apply(extended)
+        self.assertFalse(importer.preview(extended).create_relation_types)
+        self.assertEqual(extended["relation_types"][-1]["ranges"], ["ip_address"])
+
     def test_preview_is_dry_run(self):
         ontology = load_and_validate(ONTOLOGY)
         fake = FakeApi()

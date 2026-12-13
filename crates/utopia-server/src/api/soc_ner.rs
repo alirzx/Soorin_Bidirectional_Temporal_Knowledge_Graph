@@ -5,7 +5,12 @@ use std::collections::{BTreeMap, HashSet};
 use uuid::Uuid;
 
 const MODEL: &str = "bnsapa/cybersecurity-ner@1ad52f1a7686a58da2a427c0706d8b868df47181";
+#[cfg(not(test))]
 const BASE: &str = "http://models:8082";
+// The isolated native test binary uses a loopback-only model worker.
+// Both the explicit grant and trusted-origin checks remain mandatory.
+#[cfg(test)]
+const BASE: &str = "http://127.0.0.1:58462";
 static CAPACITY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
 fn grants() -> anyhow::Result<Vec<[Uuid; 3]>> {
@@ -54,7 +59,7 @@ fn candidates(event: &Value, text: &str, response: &Value) -> Option<Vec<Value>>
     }
     let mut out = BTreeMap::<String, Value>::new();
     for row in rows {
-        let value = row["value"].as_str()?.trim();
+        let value = row["value"].as_str()?;
         let label = row["source_label"].as_str()?;
         let score = row["score"].as_f64()?;
         if row["entity_type"] != "Indicator"
@@ -64,10 +69,36 @@ fn candidates(event: &Value, text: &str, response: &Value) -> Option<Vec<Value>>
             || !(0.8..=1.).contains(&score)
             || value.is_empty()
             || value.len() > 128
-            || !text.contains(value)
+            || value.trim() != value
         {
             return None;
         }
+        // The pinned service supplies values, not offsets. Resolve whole
+        // occurrences locally. Never attribute a repeated value to one span
+        // without proof, or a token fragment to a longer identifier.
+        let boundary = |c: char| !c.is_alphanumeric() && !matches!(c, '_' | '-');
+        let mut spans = text.match_indices(value).filter_map(|(start, _)| {
+            let end = start + value.len();
+            (text[..start].chars().next_back().is_none_or(boundary)
+                && text[end..].chars().next().is_none_or(boundary))
+            .then_some((start, end))
+        });
+        let (start, end) = spans.next()?;
+        let span = match (row.get("start"), row.get("end")) {
+            (None, None) if spans.next().is_none() => json!([start, end]),
+            (None, None) => Value::Null,
+            (Some(a), Some(b)) => {
+                let (a, b) = (
+                    usize::try_from(a.as_u64()?).ok()?,
+                    usize::try_from(b.as_u64()?).ok()?,
+                );
+                if (a, b) != (start, end) && !spans.any(|pair| pair == (a, b)) {
+                    return None;
+                }
+                json!([a, b])
+            }
+            _ => return None,
+        };
         let key = value.to_ascii_lowercase();
         if known.contains(&key)
             || out
@@ -79,10 +110,18 @@ fn candidates(event: &Value, text: &str, response: &Value) -> Option<Vec<Value>>
         out.insert(
             key,
             json!({"entity_type":"Indicator","value":value,"score":score,"source_label":label,
-            "model_version":MODEL,"review_required":true,"provenance":"model_proposed"}),
+            "model_version":MODEL,"review_required":true,"provenance":"model_proposed","span_bytes":span}),
         );
     }
-    Some(out.into_values().take(8).collect())
+    let mut ranked: Vec<_> = out.into_values().collect();
+    ranked.sort_by(|a, b| {
+        b["score"]
+            .as_f64()
+            .unwrap()
+            .total_cmp(&a["score"].as_f64().unwrap())
+    });
+    ranked.truncate(8);
+    Some(ranked)
 }
 
 pub(super) async fn review(state: &AppState, source: Uuid, raw: &[u8], preview: &mut Value) {
@@ -200,6 +239,19 @@ mod tests {
         let row = |v: &str| json!({"model_version":MODEL,"review_required":true,"entity_type":"Indicator","score":0.93,"value":v,"source_label":"MALWARE"});
         let mut reply = json!({"model":MODEL,"review_required":true,"proposals":[row("Malware"),row("Malware"),row("host")]});
         assert_eq!(candidates(&event, text, &reply).unwrap().len(), 1);
+        assert_eq!(
+            candidates(&event, text, &reply).unwrap()[0]["span_bytes"],
+            json!([10, 17])
+        );
+        assert!(candidates(&event, "Synthetic AntiMalware on host", &reply).is_none());
+        assert_eq!(
+            candidates(&event, "Malware Malware host", &reply).unwrap()[0]["span_bytes"],
+            Value::Null
+        );
+        reply["proposals"][0]["start"] = json!(0);
+        reply["proposals"][0]["end"] = json!(7);
+        assert!(candidates(&event, text, &reply).is_none());
+        reply["proposals"][0] = row("Malware");
         reply["proposals"][0]["entity_type"] = json!("Host");
         assert!(candidates(&event, text, &reply).is_none());
     }

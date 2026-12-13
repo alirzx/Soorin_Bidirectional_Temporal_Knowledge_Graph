@@ -28,6 +28,18 @@ class HttpAdapterTests(unittest.TestCase):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 normalize(self.request(**changes))
 
+    def test_worker_frame_isolation_and_duplicate_keys(self):
+        def frame(tenant, body):
+            return json.dumps({"http_body": body, "scope": dict(SCOPE, tenant_id=tenant)}).encode()+b"\n"
+        body = json.dumps({"profile": PROFILE, "record": RECORD})
+        stream = frame("blue", body) + frame("green", body) + frame("red", '{"record":1,"record":2}')
+        result = subprocess.run([sys.executable, "-S", "-m", "soorin.ops.http_adapter", "--worker"],
+                                input=stream, capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stderr, b"")
+        self.assertEqual([json.loads(line)["canonical_event"]["tenant_id"]
+                          for line in result.stdout.splitlines()], ["blue", "green"])
+
     def test_one_shot_protocol_and_duplicate_keys(self):
         def run(public):
             return subprocess.run([sys.executable, '-S', '-m', 'soorin.ops.http_adapter'],

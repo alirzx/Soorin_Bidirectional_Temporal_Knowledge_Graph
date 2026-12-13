@@ -20,6 +20,7 @@ pub struct AppEvent {
 #[derive(Clone)]
 pub struct AppState {
     pub pool: PgPool,
+    pub(crate) normalizers: Arc<[tokio::sync::Mutex<Option<tokio::process::Child>>; 2]>,
     pub jwt_secret: String,
     pub search: Arc<SearchIndex>,
     /// Charter（内置文档）内存索引：chat 的 search_docs 工具用
@@ -61,6 +62,7 @@ impl AppState {
         let blob = Arc::new(crate::blob::LocalBlobStore::new(data_dir.join("files")));
         Self {
             pool,
+            normalizers: Arc::new(Default::default()),
             jwt_secret,
             search,
             docs: Arc::new(crate::docs_corpus::build_index()),

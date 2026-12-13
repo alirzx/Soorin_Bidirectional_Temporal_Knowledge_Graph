@@ -500,7 +500,22 @@ async fn admit(
     ))
 }
 
+// V2 changes only generated field evidence. Explicit canonical evidence
+// identities and derived artifacts keep their independent graph semantics.
+fn attachments(event: &Value) -> bool {
+    curated_source_proof(event).is_some()
+        && !event["entities"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|e| e["entity_type"] == "EvidenceReference")
+}
+
 fn render(event: &Value) -> anyhow::Result<Value> {
+    render_profile(event, attachments(event))
+}
+
+fn render_profile(event: &Value, manifest_only: bool) -> anyhow::Result<Value> {
     let mut entities = Vec::new();
     let mut names = Vec::new();
     let mut statements = Vec::new();
@@ -588,7 +603,12 @@ fn render(event: &Value) -> anyhow::Result<Value> {
             _ => 10,
         })
         .unwrap()["entity_id"];
-    for evidence in event["evidence"].as_array().into_iter().flatten() {
+    for evidence in event["evidence"]
+        .as_array()
+        .filter(|_| !manifest_only)
+        .into_iter()
+        .flatten()
+    {
         let seed = format!(
             "{}|{}|{}|{}",
             field(event, "tenant_id")?,
@@ -941,10 +961,10 @@ async fn process_locked(
         return Err(wait_for_dependency("soc_document_repair_required"));
     }
     let key = external_key;
-    let expected_sha = rendered_checksum(&rendered)?;
+    let expected_sha = receipt_digests(event, &rendered)?;
     let document_id: Option<Uuid> = sqlx::query_scalar(
         "SELECT id FROM documents WHERE kb_id=$1 AND source_id=$2 AND external_key=$3
-         AND deleted_at IS NULL AND status='ready' AND graph_status='done' AND sha256=$4",
+         AND deleted_at IS NULL AND status='ready' AND graph_status='done' AND sha256=ANY($4)",
     )
     .bind(kb)
     .bind(source_id)
@@ -1017,7 +1037,7 @@ async fn process_locked(
     let updated = sqlx::query(
         "UPDATE soorin_ingestion_receipts SET status='bound',failure_code=NULL,updated_at=now()
          WHERE id=$1 AND kb_id=$5 AND source_id=$2 AND status='submitted' AND EXISTS (
-             SELECT 1 FROM documents WHERE id=$6 AND kb_id=$5 AND source_id=$2 AND external_key=$3 AND sha256=$4
+             SELECT 1 FROM documents WHERE id=$6 AND kb_id=$5 AND source_id=$2 AND external_key=$3 AND sha256=ANY($4)
              AND deleted_at IS NULL AND status='ready' AND graph_status='done' FOR SHARE
          )",
     )
@@ -1133,8 +1153,8 @@ async fn document_proof(
     rendered: &Value,
 ) -> anyhow::Result<Option<DocumentProof>> {
     Ok(sqlx::query_as(
-        "SELECT d.id,d.status,d.graph_status,d.sha256=$4 AS matches_receipt,v.version,
-          CASE WHEN d.status='ready' AND d.graph_status='done' AND d.sha256=$4
+        "SELECT d.id,d.status,d.graph_status,d.sha256=ANY($4) AS matches_receipt,v.version,
+          CASE WHEN d.status='ready' AND d.graph_status='done' AND d.sha256=ANY($4)
            AND r.status='bound' AND r.source_key=$6 AND r.checksum=$7 AND r.acceptance_run IS NULL
            THEN v.version END AS bound_version,
           l.embed_base_url,l.embed_model,l.embed_dim,w.outcome,w.attempts,w.charged_ms,
@@ -1149,7 +1169,7 @@ async fn document_proof(
          CROSS JOIN LATERAL (SELECT max(version) AS version FROM document_versions WHERE document_id=d.id) v
          LEFT JOIN soorin_soc_embedding_work w ON w.document_id=d.id AND w.version=v.version
          WHERE d.kb_id=$1 AND d.source_id=$2 AND d.external_key=$3 AND d.deleted_at IS NULL AND r.id=$5")
-        .bind(kb).bind(source).bind(key).bind(rendered_checksum(rendered)?).bind(receipt)
+        .bind(kb).bind(source).bind(key).bind(receipt_digests(event,rendered)?).bind(receipt)
         .bind(source_key(event)?).bind(field(event,"content_checksum")?).fetch_optional(pool).await?)
 }
 
@@ -1311,9 +1331,7 @@ async fn receipt_entities(
 }
 
 fn reviewed_relation_key(relation: &Value) -> anyhow::Result<String> {
-    let ontology: Value = serde_json::from_str(include_str!(
-        "../../../../soorin/ontology/soc_ontology_v1.yaml"
-    ))?;
+    let ontology = crate::soc_alignment::vocabulary();
     let token = |value: &str| {
         value
             .chars()
@@ -1399,7 +1417,7 @@ pub(super) async fn current_bound_version(
          JOIN documents d ON d.kb_id=r.kb_id AND d.source_id=r.source_id
          JOIN document_versions v ON v.document_id=d.id
          WHERE r.id=$1 AND r.source_id=$2 AND r.status='bound' AND r.acceptance_run IS NULL
-           AND r.source_key=$3 AND r.checksum=$4 AND d.external_key=$5 AND d.sha256=$6
+           AND r.source_key=$3 AND r.checksum=$4 AND d.external_key=$5 AND d.sha256=ANY($6)
            AND d.deleted_at IS NULL AND d.status='ready' AND d.graph_status='done'",
     )
     .bind(receipt)
@@ -1407,9 +1425,19 @@ pub(super) async fn current_bound_version(
     .bind(source_key(event)?)
     .bind(field(event, "content_checksum")?)
     .bind(external)
-    .bind(rendered_checksum(&rendered)?)
+    .bind(receipt_digests(event, &rendered)?)
     .fetch_one(pool)
     .await?)
+}
+
+// A V1 submission can still be in flight on upgrade. Both alternatives
+// are derived from the same immutable receipt, never a caller-provided digest.
+fn receipt_digests(event: &Value, rendered: &Value) -> anyhow::Result<Vec<String>> {
+    let mut hashes = vec![rendered_checksum(rendered)?];
+    if attachments(event) {
+        hashes.push(rendered_checksum(&render_profile(event, false)?)?);
+    }
+    Ok(hashes)
 }
 
 fn rendered_checksum(rendered: &Value) -> anyhow::Result<String> {
@@ -1745,7 +1773,9 @@ mod rendering_tests {
 
 #[cfg(test)]
 mod curated_source_proof_tests {
-    use super::{curated_source_proof, json};
+    use super::{
+        curated_source_proof, json, receipt_digests, render_profile, rendered_checksum, Value,
+    };
 
     #[test]
     fn curated_python_candidate_passes_native_validation_and_rendering() -> anyhow::Result<()> {
@@ -1788,6 +1818,31 @@ mod curated_source_proof_tests {
         super::validate(event)?;
         assert!(curated_source_proof(event).is_some());
         let native = super::render(event)?;
+        let legacy = render_profile(event, false)?;
+        let evidence = event["evidence"].as_array().unwrap();
+        assert_eq!(
+            native["e"].as_array().unwrap().len(),
+            event["entities"].as_array().unwrap().len()
+        );
+        assert_eq!(
+            legacy["s"].as_array().unwrap().len(),
+            native["s"].as_array().unwrap().len() + 2 * evidence.len()
+        );
+        assert_eq!(legacy["external_id"], native["external_id"]);
+        assert_eq!(
+            receipt_digests(event, &native)?,
+            vec![rendered_checksum(&native)?, rendered_checksum(&legacy)?]
+        );
+        let manifest = native["s"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r[2] == "has evidence manifest")
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(manifest[4].as_str().unwrap())?,
+            event["evidence"]
+        );
         let relations = native["s"].as_array().unwrap();
         for (predicate, field) in [
             ("originated from", "raw_record.src_ip"),

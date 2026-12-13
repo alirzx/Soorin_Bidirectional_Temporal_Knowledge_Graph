@@ -127,6 +127,18 @@ async fn efficiency_queue_replay() -> anyhow::Result<()> {
     }
     capacity.store(0, Ordering::Release);
     tokio::time::timeout(Duration::from_secs(10), worker).await???;
+    // Only observed destination fields are directional. Count evidence by
+    // document so that distinct occurrences sharing an IP cannot mask loss.
+    let destinations:i64=sqlx::query_scalar(
+        "SELECT count(DISTINCT e.document_id) FROM facts f JOIN fact_evidence e ON e.fact_id=f.id
+         JOIN relation_types r ON r.id=f.predicate_id WHERE f.kb_id=$1 AND r.key='destination_address'
+         AND f.invalidated_at IS NULL").bind(kb).fetch_one(&pool).await?;
+    let expected = corpus
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|v| v["record"]["dest_ip"].is_string())
+        .count();
+    assert!(destinations as usize >= expected);
     for (id, row) in receipts {
         let (code,response)=call(app.clone(),format!("/api/v1/kbs/{kb}/knowledge/readiness"),&pat,
             json!({"tenant_id":"tenant-blue","source_system":"splunk","source_instance":"splunk-e2e","source_id":source,"alert_id":row,"receipt_id":id})).await?;

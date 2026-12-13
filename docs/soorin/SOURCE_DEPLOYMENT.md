@@ -438,3 +438,7 @@ time. Only ready permits use of root_id. Typed coverage is unknown and vector
 coverage optional. This is a sequence of live observations, without a shared
 snapshot. Recheck before analysis. Receipt-only tokens remain status-only.
 Deploy the API before enabling the SOC gate. No migration or extra token scope.
+
+## Local V2 candidate
+
+Use the V2 manifest before selecting a candidate SHA. Build the Rust application and Python adapter together. A server on V1 cannot verify a new compact hash. Preserve historical evidence and confirm restore capability before switching writers. See the [qualification report](STRUCTURAL_PIPELINE_EFFICIENCY_V2.md).
