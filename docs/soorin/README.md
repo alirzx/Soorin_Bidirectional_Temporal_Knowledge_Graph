@@ -1,6 +1,6 @@
 # Soorin TKG | Product & Engineering Documentation
 
-[Structural and pipeline efficiency V2](STRUCTURAL_PIPELINE_EFFICIENCY_V2.md) covers the local candidate, comparison and release gates.
+[Structural and pipeline efficiency V2](STRUCTURAL_PIPELINE_EFFICIENCY_V2.md) records the merged V2 implementation, measured local 5K workload and outstanding release gates.
 
 [Knowledge efficiency v1](KNOWLEDGE_EFFICIENCY_V1.md) covers app migration 10013, scoped NER previews, embedding budgets, CPU measurements and rollback.
 
@@ -50,16 +50,16 @@ flowchart LR
 
 A valid receipt confirms **admission**, not completion. A `bound` receipt requires the expected typed entities, current-document-version evidence and authority links. Exact identity lookup uses source authority; similarity never automatically merges identities. Hybrid search may operate lexical-only when dense inference is unavailable, so verify retrieval metadata rather than inferring model execution from returned results.
 
-The [native curated HTTP profile](MANUAL_SOC_INGESTION.md) supports the reviewed Splunk Alert, attributed TriageDecision and versioned Case profiles, not arbitrary vendor or batch input. Agentic_SOC remains a separate service and the producer source repository is a read-only integration reference.
+The [native curated HTTP profile](MANUAL_SOC_INGESTION.md) supports the reviewed Splunk Alert, attributed TriageDecision and versioned Case profiles, not arbitrary vendor or batch input. Agentic_SOC remains a separate service and the producer source repository remains independently versioned.
 
 ## Release qualification
 
-| Gate | State at the derived-record source checkpoint |
+| Gate | State at the V2 merge checkpoint |
 |---|---|
-| Source contracts and CI | Previous qualified revision passed; verify the exact new revision before deployment |
-| Server 55 topology | Existing app, PostgreSQL, proxy, isolated embedding and reranker; NER activation is a planned gate |
+| Source contracts and CI | PR #4 merged at 228e9a9c; seven CI jobs passed on 6ea8f9ff; qualify the final reviewed revision |
+| Server 55 topology | Existing app, PostgreSQL, proxy, isolated embedding and reranker; NER remains disabled |
 | Derived knowledge | Source contracts implemented; persisted exact-version receipts, Case convergence and live Recon remain acceptance gates |
-| Model quality | Earlier embedding/hybrid evidence is historical; qualify all enabled roles with actual inference |
+| Model quality | Local pinned-model 5K completed; final post-patch load and legacy reranker timeout remain open |
 | Production | Preserve both existing KBs, source bindings, credentials, data volumes, caches and rollback images; no production sign-off implied |
 
 For a fresh disposable lab, use new state volumes and verified ownership guards. For an existing installation, use preserve mode and matched backup/restore checks.

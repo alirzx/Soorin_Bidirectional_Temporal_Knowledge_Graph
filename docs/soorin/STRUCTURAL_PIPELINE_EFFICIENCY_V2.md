@@ -2,7 +2,7 @@
 
 ## Current state
 
-Local engineering candidate based on TKG f15ee2dbfdf7bdcd083be994e0bf4a9aee438345, SOC 743f49310ebc98cae8339930b69ccb5edbf00faf and Privacy Gateway 226af03eda940a624b33e2ab722536fe9b90d9f5. The last reported server TKG revision is V1. No server observation, release, migration or deployment is implied. See [ADR 0067](../decisions/0067-soc-projection.md) and [the historical V1 report](KNOWLEDGE_EFFICIENCY_V1.md).
+Merged engineering release based on TKG f15ee2dbfdf7bdcd083be994e0bf4a9aee438345, SOC 743f49310ebc98cae8339930b69ccb5edbf00faf and Privacy Gateway 226af03eda940a624b33e2ab722536fe9b90d9f5. The last reported server TKG revision is V1. PR #4 merged at `228e9a9c95c20c092523e772a7f6e00a1122f67f`; feature head `6ea8f9ffdd429721eee5eff2d27c5325c77ce32d` passed all seven CI jobs in run 49152176438. No V2 server deployment or production acceptance is implied. See [ADR 0067](../decisions/0067-soc-projection.md) and [the historical V1 report](KNOWLEDGE_EFFICIENCY_V1.md).
 
 ## Technical knowledge
 
@@ -120,24 +120,47 @@ Timing outside this harness uses SOC scripts/tkg_receipt_latency.py. Keep occurr
 
 ### Selective build manifest for a future authorized server window
 
-No release SHA has been selected. Pin the reviewed, CI-qualified merge SHA before building. Stay on schema 114 with 10013 as the latest migration. No migration, ownership change or runtime grant expansion is required. Leave SOC on its independently verified revision. Check the actual deployed privacy gateway revision separately.
+The V2 implementation merge is recorded above. Pin the final reviewed source SHA on the designated server remote before building. Stay on schema 114 with 10013 as the latest migration. No migration, ownership change or runtime grant expansion is required. Leave SOC on its independently verified revision. Check the actual deployed privacy gateway revision separately.
 
 | Service | Action on approval | Reason |
 |---|---|---|
 | TKG application | BUILD_REQUIRED | Rust server, store, ontology include and Python adapter must ship together |
 | TKG PostgreSQL | UNCHANGED | Preserve volumes, owner, restricted role, grants and ledger |
 | Embedding and reranker workers | UNCHANGED | Reuse qualified CPU image and verified caches |
-| NER worker | RECREATE_ONLY | Enable isolated service with the existing qualified CPU image and pinned cache |
-| Model proxy | RECREATE_ONLY | Apply the NER profile and private route |
+| NER worker | DISABLED | Preserve cache and implementation; no activation in this release |
+| Model proxy | UNCHANGED | Preserve existing embedding/reranker topology |
 | SOC API, Agents, Web, Sync and Reconcile | UNCHANGED | No coordinated image change or new producer contract |
 | SOC Fusion, Connectors, Ingest, Correlation and Realtime | UNCHANGED | No transport change |
 | Privacy Gateway | UNCHANGED | Keep encryption, scoped aliases, fail-closed admission and existing TLS |
 
-No new production variables. Keep SOORIN_ENABLE_NER off by default. For the proposed controlled review profile set it to on with a verified SOORIN_NER_CACHE_VOLUME and an explicit SOORIN_SOC_NER_PREVIEW_SCOPES JSON list of workspace, KB and source UUID triples. The default empty list grants nothing. No wildcard. The source runner adds the private models port 8082 to trusted origins. An authorized preview with X-Soorin-Ner-Review set to 1 is required. Enforce one concurrent review, three seconds, 16–384 ASCII bytes, minimum score 0.8 and eight results. No ingestion dependency. All profile changes require recreation. Retain four embedding attempts and a 30,000 ms budget unless separately qualified. The QA variables above apply only to the ignored native test and its subprocess.
+No new production variables. Keep `SOORIN_ENABLE_NER=off` and `SOORIN_SOC_NER_PREVIEW_SCOPES=[]`. Retain four embedding attempts and a 30,000 ms budget unless separately qualified. NER QA settings are not deployment settings. Preserve the existing model revision and cache mounts.
 
 1. Verify the approved SHA, image labels, existing compose project, network names, model revisions and free capacity. Keep aisoc-tkg and aisoc-privacy intact. Quiesce delivery, preserve outbox offsets, back up database, application files and private configuration, and rehearse a restore.
-2. Follow [the source deployment runbook](SOURCE_DEPLOYMENT.md) with the inventory-confirmed project, preserve mode and existing SOORIN_MODEL_BUILD_REVISION. Run config, build-app, images and preflight with the source runner. Verify all three caches offline. Never rebuild a model to enable the preview profile alone.
+2. Follow [the source deployment runbook](SOURCE_DEPLOYMENT.md) with the inventory-confirmed project, preserve mode and existing SOORIN_MODEL_BUILD_REVISION. Run config, build-app, images and preflight with the source runner. Verify both enabled model caches offline; retain the disabled NER cache.
 3. Preview the create-only ontology importer with --destination-v2 on the intended KB. Inspect all additions and conflicts before an authorized --apply. Existing installations without this extension retain open destination facts. Do not remove historical nodes. No bulk rewrite or compaction is part of this candidate.
-4. For authorized NER activation use the documented full profile up with no build or pull. Check health, restricted access, three normalizer profiles, an authorized preview and scope denial. Verify duplicate/revised admissions, scoped readiness, current and historical citations, directional IP pivots and semantic fallback before resuming the outbox.
+4. Use `run up --app-only` for unchanged topology. Check health, restricted access, three normalizer profiles and scope denial. Verify duplicate/revised admissions, scoped readiness, current and historical citations, directional IP pivots and semantic fallback before resuming the outbox. Confirm NER is disabled.
 5. The remaining server test must follow a real authorized connector through persistence, outbox, reconciliation, independent coordinator lanes and an authenticated investigation. Verify privacy failure, fair scheduling, case history, evidence-linked report, optional enrichment outage, recovery and Graph Explorer. Measure admissions and completed investigations separately.
 6. On failure suspend delivery and preserve all evidence. Before compact writes, revert the app and profile to verified image IDs. After writes use a compatible forward fix or coordinated restore and reconciliation. Older code cannot validate compact hashes. Never reset a budget ledger or remove a volume to force readiness.
+
+## Recorded sustained 5K result and outstanding gates
+
+The local pinned-model HTTP wave completed before the final superseded-reservation patch. Its 5,000 scheduled occurrences arrived in 3,600.000 s, with 50 exact replays and 23 revisions. Root verification finished at 3,695.911 s (includes verification, not just queue drain). All 5,000 current roots verified, 5,023 receipts bound, 5,000 current vectors, zero bad receipts, pending receipts, active or failed jobs. Receipt p50/p95/p99/max: 494.262/2001.397/6531.051/14678.786 ms. Sampled maxima: 14 pending receipts, 41 active jobs, 13.25 s oldest pending. 25 searches completed and 100 NER reviews ran in QA.
+
+| Accounting | Observed value |
+|---|---:|
+| Total completed jobs | 25614 |
+| Handler calls / deferrals | 36180 / 10555 |
+| Full typed materializations | 498 |
+| Jobs / distinct occurrence | 5.1228 |
+| Handler calls / distinct occurrence | 7.236 |
+| Current reused / stored vectors | 1774 / 3226 |
+| SQL calls / DML calls | 2680580 / 1152724 |
+| Attributed WAL bytes | 1184286774 |
+| Database allocated size | 420 MB |
+| Current source text / vector bytes | 44487181 / 20500000 |
+
+These totals include revisions, reads and verification. They are not isolated ingestion costs. The 16-row paired mock comparison above is the controlled cost comparison; do not infer production throughput or full investigation capacity from either experiment. The 5K dataset and harness are reproducible through the commands above; no raw organizational data is included.
+
+The 12-query ranking pilot recorded Recall@4 1.0 in both modes, MRR 0.9167 to 1.0 and nDCG 0.9385 to 1.0. Batch 8/window 48 took 16.155 s; batch 16/window 48 took 19.247 s. The separate legacy cpu_rerank_benchmark timed out with a 55 s client limit; retain this as a failed quality gate, not evidence that the new ranking pilot failed. NER stays off in production.
+
+The historical 5K ledger retained 11 superseded running reservations with zero live leases and no published stale vectors. The subsequent patch closes a version-changed reservation while preserving its charge; CI passed, but a fresh integrated run of the final code remains unverified. Do not modify the historical QA database to manufacture a pass. Local Python tests reported 264 passed plus 109 subtests; SOC regressions reported 248 passed. The Mode D SOC HTTP harness exists but its completion is unconfirmed. Full product connector-to-investigation, DLP, Graph Explorer, historical coverage and final-candidate load acceptance remain open. Preserve /tmp/ke2 and private archived evidence outside Git. See [testing](TESTING_AND_EVALUATION.md) for reproduction and the [source deployment runbook](SOURCE_DEPLOYMENT.md) for cutover.

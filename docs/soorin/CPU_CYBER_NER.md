@@ -34,7 +34,7 @@ The published config exposes `Indicator`, `Malware`, `Organization`, `System`, a
 
 ## Isolated model deployment
 
-Use `models-ner` with profile `models-isolated-ner` and `SOORIN_ENABLE_NER=on` in the canonical [source deployment](SOURCE_DEPLOYMENT.md). Its private worker listens on 8080; the proxy exposes `http://models:8082/ner` to the app. Verify the pinned NER cache offline, reuse the compatible CPU image, then qualify readiness and synthetic English inference. It has independent resources and queue. No NER proposal is automatically materialized as an authoritative SOC graph fact. The next Server 55 rollout targets NER activation; actual inference is still a gate.
+Use `models-ner` with profile `models-isolated-ner` and `SOORIN_ENABLE_NER=on` in the canonical [source deployment](SOURCE_DEPLOYMENT.md). Its private worker listens on 8080; the proxy exposes `http://models:8082/ner` to the app. Verify the pinned NER cache offline, reuse the compatible CPU image, then qualify readiness and synthetic English inference. It has independent resources and queue. No NER proposal is automatically materialized as an authoritative SOC graph fact. The next Server 55 rollout explicitly keeps NER disabled (`SOORIN_ENABLE_NER=off`, `SOORIN_SOC_NER_PREVIEW_SCOPES=[]`). Preserve the model cache and review-only implementation. V2 synthetic QA executed 100 requests without model failure, but its small labeled pilot found zero true positives, two false positives and seven misses. This does not justify production activation. A separate approved evaluation is required.
 
 ## V1 baseline update
 

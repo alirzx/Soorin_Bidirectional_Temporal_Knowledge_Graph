@@ -20,7 +20,7 @@ This is the canonical source deployment for local and Server 55 operation. Older
 | models-proxy | Internal DNS alias models on the app's models network, forwards to the private worker network | 0.15 CPU / 128 MiB |
 | models-embedding | Offline BAAI/bge-m3 on port 8080 through proxy, read-only /models/embedding | 1.2 CPUs / 3 GiB |
 | models-reranker | Offline BAAI/bge-reranker-v2-m3 on port 8081 through proxy, read-only /models/reranker | 1.4 CPUs / 3 GiB |
-| models-ner | Offline cybersecurity NER on proxy port 8082; read-only /models/ner; opt-in profile, required for the next Server 55 qualification | 0.25 CPU / 896 MiB |
+| models-ner | Offline cybersecurity NER on proxy port 8082; read-only /models/ner; opt-in profile; disabled for the next Server 55 release | 0.25 CPU / 896 MiB |
 
 Allow host, build, page-cache and backup headroom above the combined runtime limits.
 Measure concurrency, RSS, cold-start time and queue deadlines on the target.
@@ -145,8 +145,8 @@ run build-app
 # Reuse the qualified CPU image; build-models only at the selected model revision if needed.
 run images
 run preflight
-# For unchanged topology: run up --app-only. For approved NER activation:
-run up
+# V2 Server 55: preserve topology and leave NER disabled.
+run up --app-only
 run health
 run status
 ```
@@ -263,19 +263,19 @@ SOORIN_PROD_DATA_VOLUME=soorin-tkg-server55_fresh_data_20261128
 SOORIN_EMBEDDING_CACHE_VOLUME=soorin-tkg-server55_soorin_embedding_cache
 SOORIN_RERANKER_CACHE_VOLUME=soorin-tkg-server55_soorin_reranker_cache
 SOORIN_NER_CACHE_VOLUME=soorin-tkg-server55_soorin_ner_cache
-SOORIN_ENABLE_NER=on
+SOORIN_ENABLE_NER=off
+SOORIN_SOC_NER_PREVIEW_SCOPES=[]
+SOORIN_SOC_EMBED_ATTEMPTS=4
+SOORIN_SOC_EMBED_WALL_MS=30000
 SOORIN_MODEL_DIAGNOSTICS=off
 SOORIN_SOC_INTEGRATION=on
-SOORIN_MODEL_BUILD_REVISION=568b3aa7cd9497cb598506dc841f5b809b8483ca
+SOORIN_MODEL_BUILD_REVISION=2d59823dd0bcec8fdd6ba564a48a71af268d8faf
 SOORIN_BUILD_JOBS=1
-SOORIN_DB_MAX_CONNECTIONS=8
-SOORIN_RERANK_TIMEOUT_SECONDS=75
-SOORIN_RERANK_DEADLINE_SECONDS=165
-SOORIN_RERANK_MAX_CANDIDATES=16
-SOORIN_RERANK_BATCH_SIZE=8
+SOORIN_DB_MAX_CONNECTIONS=16
+# Preserve the inspected effective reranker settings; qualify before tuning.
 ```
 
-The example is the target for the next Server 55 rollout, not proof of deployed settings. NER is currently absent; verify its existing cache offline before setting on. Preserve the existing SOC integration and quiesce/drain its writers during the matched backup and cutover window. Do not disable or recreate bindings, KBs or credentials merely to upgrade. If NER verification fails, keep it off and report the incomplete gate.
+The example is the proposed V2 preserve-mode profile, not a fresh server observation. NER must remain off; retain its cache. Verify the currently qualified CPU image and all effective settings against the live inventory. Quiesce and drain writers during matched backup and cutover; retain bindings, KBs and credentials. Do not copy QA bindings or synthetic credentials.
 
 The model image reference must resolve to the existing qualified CPU image with
 the selected revision label. With the template naming convention, keep
@@ -335,11 +335,10 @@ docker inspect --format '{{.Name}} {{.Config.Image}} {{json .HostConfig.PortBind
 docker stop "$TKG_CADDY_ID" && docker rm "$TKG_CADDY_ID"
 ```
 
-For unchanged topology recreate only the app. For the planned NER activation, review the effective configuration and use full `run up` (no build or pull); it creates the NER worker and updates changed services. Do not force-recreate DB or existing workers. Check their container IDs and mounts before and after. `--app-only` cannot create NER. Qualify direct HTTP from an authorized LAN client.
+For V2 recreate only the app with `run up --app-only`. Preserve DB, proxy, embedding and reranker container identities and mounts. NER activation is outside this release. LAN HTTP is restricted to synthetic credentials and data; use approved HTTPS for sensitive product traffic.
 
 ```bash
-# With NER newly enabled, use run up instead of app-only.
-run up
+run up --app-only
 run health
 run status
 base=http://192.168.0.55:2516
@@ -439,6 +438,6 @@ coverage optional. This is a sequence of live observations, without a shared
 snapshot. Recheck before analysis. Receipt-only tokens remain status-only.
 Deploy the API before enabling the SOC gate. No migration or extra token scope.
 
-## Local V2 candidate
+## Merged V2 release and acceptance
 
-Use the V2 manifest before selecting a candidate SHA. Build the Rust application and Python adapter together. A server on V1 cannot verify a new compact hash. Preserve historical evidence and confirm restore capability before switching writers. See the [qualification report](STRUCTURAL_PIPELINE_EFFICIENCY_V2.md).
+V2 implementation merged at `228e9a9c95c20c092523e772a7f6e00a1122f67f` with all seven feature CI jobs passing. Pin the final reviewed documentation/source revision available on the designated server remote. Schema remains 114; no new migration or grants. Final-candidate runtime qualification remains open. Build the Rust application and Python adapter together. A server on V1 cannot verify a new compact hash. Preserve historical evidence and confirm restore capability before switching writers. See the [qualification report](STRUCTURAL_PIPELINE_EFFICIENCY_V2.md).
