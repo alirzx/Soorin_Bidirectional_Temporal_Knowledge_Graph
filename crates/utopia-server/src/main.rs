@@ -36,6 +36,7 @@ mod retrieval;
 mod rss_full_content;
 mod search_recovery;
 mod soc_alignment;
+mod soc_embedding;
 mod state;
 mod time_resolution;
 mod time_text;
@@ -100,6 +101,8 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     utopia_llm::model_request_limits()?;
+    soc_embedding::limits()?;
+    api::check_ner_config()?;
     let cfg = AppConfig::load()?;
 
     // 迁移要建表建触发器，运行时不需要那些权限。两者分开，应用才能用一个
@@ -393,9 +396,13 @@ async fn dispatch(st: &state::AppState, job: &utopia_store::jobs::Job) -> anyhow
             let client = llm_util::embed_client(&settings)
                 .ok_or_else(|| anyhow::anyhow!("embedding_not_configured"))?;
             let started = std::time::Instant::now();
-            pipeline::embed_pending(st, &settings, &client, document).await?;
+            if soc_embedding::curated(&doc) {
+                soc_embedding::run(st, &doc, &settings, &client).await?;
+            } else {
+                pipeline::embed_pending(st, &settings, &client, document).await?;
+            }
             tracing::debug!(document_id=%document, kb_id=%doc.kb_id, job_id=job.id,
-                duration_ms=started.elapsed().as_millis(), "soc.embedding_completed");
+                duration_ms=started.elapsed().as_millis(), "soc.embedding_job_finished");
             Ok(())
         }
         "soc_ingest" => {
@@ -530,6 +537,12 @@ async fn dispatch(st: &state::AppState, job: &utopia_store::jobs::Job) -> anyhow
                 .ok_or_else(|| anyhow::anyhow!("payload 缺少 kb_id"))?;
             match utopia_store::materialize::try_materialize(&st.pool, kb_id).await? {
                 Some(typed) => {
+                    // Extraction can wake a receipt before edge evidence exists.
+                    // Give submitted parents a second chance after the projection
+                    // commits. Each one still runs the complete binding proof.
+                    if let Err(error) = api::soc_ingestion::wake_projected(&st.pool, kb_id).await {
+                        tracing::warn!(%kb_id, %error, "soc.projection_wake_failed");
+                    }
                     if typed.added > 0 || typed.merged > 0 || typed.retired > 0 {
                         let _ = utopia_store::audit::record(
                             &st.pool,

@@ -1,5 +1,7 @@
 # Soorin TKG | Product & Engineering Documentation
 
+[Knowledge efficiency v1](KNOWLEDGE_EFFICIENCY_V1.md) covers app migration 10013, scoped NER previews, embedding budgets, CPU measurements and rollback.
+
 [Unified TKG Access V1](UNIFIED_TKG_ACCESS_V1.md) documents scoped graph readers and the SOC Gateway.
 
 **Soorin Temporal Knowledge Graph** is a standalone, evidence-first, bitemporal knowledge service for security operations. Its API and deployment contracts are implemented; a synthetic Server 55 image/model/ingestion/retrieval E2E has passed, while live agents and production acceptance remain pending. This documentation distinguishes *product capabilities*, *source-level validation*, *runtime acceptance* and *production approval*.

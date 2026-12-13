@@ -37,6 +37,20 @@ class SourceDeployment(unittest.TestCase):
         self.fixture(**values)
         return deploy.configuration(self.env, project, "a"*40)[1]
 
+    def test_preview_grants_are_independent_of_worker_and_budget(self):
+        scope = json.dumps([["00000000-0000-4000-8000-000000000001"] * 3])
+        for flag in ("on", "off"):
+            for grant in ("[]", scope):
+                services = self.render(SOORIN_ENABLE_NER=flag, SOORIN_SOC_NER_PREVIEW_SCOPES=grant)["services"]
+                self.assertEqual("models-ner" in services, flag == "on")
+                env = services["app"]["environment"]
+                self.assertEqual(env["SOORIN_SOC_NER_PREVIEW_SCOPES"], grant)
+                self.assertEqual(env["SOORIN_SOC_EMBED_ATTEMPTS"], "4")
+        for kwargs in (dict(SOORIN_SOC_EMBED_ATTEMPTS="17"), dict(SOORIN_SOC_EMBED_WALL_MS="0"),
+                       dict(SOORIN_SOC_NER_PREVIEW_SCOPES='[["*"]]')):
+            with self.assertRaises(deploy.DeploymentError):
+                self.render(**kwargs)
+
     def test_local_default(self):
         data = self.render()
         self.assertEqual(data["name"], "soorin-tkg-local")

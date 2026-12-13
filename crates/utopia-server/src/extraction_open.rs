@@ -999,7 +999,13 @@ pub(crate) async fn run_open(
 
     // 名字向量的嵌入客户端（0041 决定 3 通道 2）。没配嵌入模型就是 None：召回退回
     // 字面相等，抽取照常
-    let embed = settings.and_then(crate::llm_util::embed_client);
+    // SOC canonical keys resolve by authority. Neither nearest-name matching nor
+    // a whole-KB name-vector sweep belongs on this document's critical path.
+    let embed = if pushed && crate::soc_embedding::curated(doc) {
+        None
+    } else {
+        settings.and_then(crate::llm_util::embed_client)
+    };
     // 文档自己说到的日期（0064 决定 1）：每一块报上来的，连它所在的标题路径。块与块之间
     // 不传——一条日期管到哪，看的是它自己那一块正文里的标题，块并行抽的时候照样成立（#588）
     let mut time_entries: Vec<utopia_extract::time::TimeEntry> = Vec::new();

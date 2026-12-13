@@ -1,5 +1,7 @@
 # Local and Server 55 source deployment
 
+[Knowledge efficiency v1](KNOWLEDGE_EFFICIENCY_V1.md) covers app migration 10013, scoped NER previews, embedding budgets, CPU measurements and rollback.
+
 [Unified TKG Access V1](UNIFIED_TKG_ACCESS_V1.md) documents scoped graph readers and the SOC Gateway.
 
 Use the [graph quality release runbook](SERVER55_GRAPH_QUALITY_RELEASE_RUNBOOK.md) for the future preserve-mode rollout and rollback checklist.

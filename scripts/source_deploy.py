@@ -145,6 +145,18 @@ def validate(data):
     require(len(volumes) == len(set(volumes)) and all(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]+", v)
             for v in volumes), "Distinct named volumes required.")
     e, pg = app["environment"], db["environment"]
+    for setting, ceiling in (("SOORIN_SOC_EMBED_ATTEMPTS", 16), ("SOORIN_SOC_EMBED_WALL_MS", 120000)):
+        value = e[setting]
+        require(bool(re.fullmatch(r"[0-9]{1,6}", value)) and 1 <= int(value) <= ceiling,
+                f"Invalid {setting}.")
+    try:
+        scopes = json.loads(e["SOORIN_SOC_NER_PREVIEW_SCOPES"])
+        require(isinstance(scopes, list) and all(
+            isinstance(scope, list) and len(scope) == 3 and
+            all(isinstance(v, str) and str(uuid.UUID(v)) == v for v in scope)
+            for scope in scopes), "Invalid NER preview scope.")
+    except (ValueError, TypeError):
+        raise DeploymentError("Invalid NER preview scope.") from None
     require(e["UTOPIA_MODEL_TRUSTED_ORIGINS"].split(",") == [f"http://models:{8080+i}" for i in range(len(roles))],
             "Incorrect trusted model origins.")
     require(pg["POSTGRES_PASSWORD"] != pg["UTOPIA_APP_DB_PASSWORD"], "Database passwords must differ.")

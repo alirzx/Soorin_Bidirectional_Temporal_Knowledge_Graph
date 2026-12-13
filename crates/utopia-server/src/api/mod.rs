@@ -25,6 +25,7 @@ pub(crate) mod rule_routes;
 mod search_routes;
 mod settings_routes;
 mod soc_curated;
+pub(crate) use soc_curated::ner::check_config as check_ner_config;
 mod soc_event_validation;
 pub(crate) mod soc_ingestion;
 mod soc_knowledge;

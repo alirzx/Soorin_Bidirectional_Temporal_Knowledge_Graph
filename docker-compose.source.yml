@@ -30,6 +30,9 @@ services:
         APT_LAST_DEBIAN_URL: ${APT_LAST_DEBIAN_URL:-https://mirrors.huaweicloud.com/repository/debian}
         APT_LAST_SECURITY_URL: ${APT_LAST_SECURITY_URL:-https://mirrors.huaweicloud.com/repository/debian-security}
     environment:
+      SOORIN_SOC_NER_PREVIEW_SCOPES: "${SOORIN_SOC_NER_PREVIEW_SCOPES:-[]}"
+      SOORIN_SOC_EMBED_ATTEMPTS: ${SOORIN_SOC_EMBED_ATTEMPTS:-4}
+      SOORIN_SOC_EMBED_WALL_MS: ${SOORIN_SOC_EMBED_WALL_MS:-30000}
       UTOPIA_MODEL_TRUSTED_ORIGINS: http://models:8080,http://models:8081
   models-embedding:
     build:

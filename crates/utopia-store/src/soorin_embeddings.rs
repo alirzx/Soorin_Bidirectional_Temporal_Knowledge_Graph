@@ -5,11 +5,15 @@ use utopia_core::{models::LlmSettings, AppError, AppResult};
 use uuid::Uuid;
 
 pub fn identity(settings: &LlmSettings) -> String {
-    let value = serde_json::json!([
-        settings.embed_base_url,
-        settings.embed_model,
-        settings.embed_dim
-    ]);
+    fingerprint(
+        settings.embed_base_url.as_deref(),
+        settings.embed_model.as_deref(),
+        settings.embed_dim,
+    )
+}
+
+pub fn fingerprint(base: Option<&str>, model: Option<&str>, dim: Option<i32>) -> String {
+    let value = serde_json::json!([base, model, dim]);
     let digest: String = Sha256::digest(value.to_string().as_bytes())
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -32,10 +36,20 @@ pub async fn write(
     expected: &LlmSettings,
 ) -> AppResult<()> {
     let mut tx = pool.begin().await?;
+    write_tx(&mut tx, items, expected).await?;
+    tx.commit().await?;
+    request_index(pool, items).await
+}
+
+pub async fn write_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    items: &[(Uuid, Vec<f32>)],
+    expected: &LlmSettings,
+) -> AppResult<()> {
     let current: LlmSettings =
         sqlx::query_as("SELECT * FROM llm_settings WHERE workspace_id=$1 FOR SHARE")
             .bind(expected.workspace_id)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut **tx)
             .await?;
     if identity(&current) != identity(expected) {
         return Err(AppError::Conflict(
@@ -58,9 +72,12 @@ pub async fn write(
         sqlx::query("UPDATE chunks c SET embedding=$2,embedding_model=$3 FROM knowledge_bases k WHERE c.id=$1 AND k.id=c.kb_id AND k.workspace_id=$4 AND c.superseded_at IS NULL
           AND (c.embedding IS NULL OR c.embedding_model IS DISTINCT FROM $3 OR vector_norm(c.embedding)=0 OR vector_dims(c.embedding)<>vector_dims($2))
           AND EXISTS(SELECT 1 FROM documents d WHERE d.id=c.document_id AND d.deleted_at IS NULL FOR SHARE)")
-            .bind(id).bind(pgvector::Vector::from(vector.clone())).bind(&model).bind(expected.workspace_id).execute(&mut *tx).await?;
+            .bind(id).bind(pgvector::Vector::from(vector.clone())).bind(&model).bind(expected.workspace_id).execute(&mut **tx).await?;
     }
-    tx.commit().await?;
+    Ok(())
+}
+
+pub async fn request_index(pool: &PgPool, items: &[(Uuid, Vec<f32>)]) -> AppResult<()> {
     if let Some((_, vector)) = items.first() {
         crate::vector_index::request(pool, crate::vector_index::Target::Chunks, vector.len())
             .await?;
