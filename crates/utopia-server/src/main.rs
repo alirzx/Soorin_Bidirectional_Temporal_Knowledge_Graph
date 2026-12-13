@@ -381,6 +381,45 @@ async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
+async fn publish_projection(
+    st: &state::AppState,
+    kb_id: Uuid,
+    job_id: i64,
+    typed: utopia_store::materialize::Outcome,
+) -> anyhow::Result<()> {
+    // Extraction can wake a receipt before edge evidence exists.
+    // Give submitted parents a second chance after the projection
+    // commits. Each one still runs the complete binding proof.
+    if let Err(error) = api::soc_ingestion::wake_projected(&st.pool, kb_id).await {
+        tracing::warn!(%kb_id, %error, "soc.projection_wake_failed");
+    }
+    if typed.added > 0 || typed.merged > 0 || typed.retired > 0 {
+        let _ = utopia_store::audit::record(
+            &st.pool,
+            Some(kb_id),
+            Uuid::nil(),
+            "alignment.materialized",
+            "knowledge_base",
+            Some(kb_id),
+            serde_json::json!({
+                "job_id": job_id,
+                "added": typed.added,
+                "merged": typed.merged,
+                "retired": typed.retired,
+            }),
+        )
+        .await;
+        st.emit_graph(kb_id);
+    }
+    // 有新行才值得勘误看一眼；没新行的重算不排
+    if typed.added > 0 {
+        errata::schedule_if_ready(st, kb_id).await?;
+    }
+    // 队列卡片按绑定的状态显示，重算完了才算这条判定「落地」
+    st.emit_review(kb_id);
+    Ok(())
+}
+
 async fn dispatch(st: &state::AppState, job: &utopia_store::jobs::Job) -> anyhow::Result<()> {
     match job.kind.as_str() {
         "soc_reembed_document" => {
@@ -536,39 +575,7 @@ async fn dispatch(st: &state::AppState, job: &utopia_store::jobs::Job) -> anyhow
                 .and_then(|s| s.parse().ok())
                 .ok_or_else(|| anyhow::anyhow!("payload 缺少 kb_id"))?;
             match utopia_store::materialize::try_materialize(&st.pool, kb_id).await? {
-                Some(typed) => {
-                    // Extraction can wake a receipt before edge evidence exists.
-                    // Give submitted parents a second chance after the projection
-                    // commits. Each one still runs the complete binding proof.
-                    if let Err(error) = api::soc_ingestion::wake_projected(&st.pool, kb_id).await {
-                        tracing::warn!(%kb_id, %error, "soc.projection_wake_failed");
-                    }
-                    if typed.added > 0 || typed.merged > 0 || typed.retired > 0 {
-                        let _ = utopia_store::audit::record(
-                            &st.pool,
-                            Some(kb_id),
-                            Uuid::nil(),
-                            "alignment.materialized",
-                            "knowledge_base",
-                            Some(kb_id),
-                            serde_json::json!({
-                                "job_id": job.id,
-                                "added": typed.added,
-                                "merged": typed.merged,
-                                "retired": typed.retired,
-                            }),
-                        )
-                        .await;
-                        st.emit_graph(kb_id);
-                    }
-                    // 有新行才值得勘误看一眼；没新行的重算不排
-                    if typed.added > 0 {
-                        errata::schedule_if_ready(st, kb_id).await?;
-                    }
-                    // 队列卡片按绑定的状态显示，重算完了才算这条判定「落地」
-                    st.emit_review(kb_id);
-                    Ok(())
-                }
+                Some(typed) => publish_projection(st, kb_id, job.id, typed).await,
                 None => Err(anyhow::anyhow!("typed projection busy").context(
                     utopia_core::Deferred::new(std::time::Duration::from_secs(10)),
                 )),
@@ -629,7 +636,7 @@ async fn dispatch(st: &state::AppState, job: &utopia_store::jobs::Job) -> anyhow
         }
         "resolve_time" => {
             let id = payload_document_id(&job.payload)?;
-            time_resolution::resolve_document(st, id).await
+            time_resolution::resolve_job(st, id, Some(job.id)).await
         }
         "resolve_types" => {
             let kb_id: Uuid = job

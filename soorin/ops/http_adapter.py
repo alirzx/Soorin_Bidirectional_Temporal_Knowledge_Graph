@@ -1,7 +1,7 @@
-"""Bounded one-shot normalization worker for authenticated native HTTP routes.
+"""Bounded normalization worker for authenticated native HTTP routes.
 
 No database, network, model or durable queue. Source scope comes from the Rust
-server, never from the submitted record. Protocol is one JSON object on stdin.
+server, never from the submitted record. Default is a single object. --worker uses one JSON line per request and response.
 """
 import json
 import sys
@@ -45,9 +45,8 @@ def normalize(request):
     return result
 
 
-def main():
+def handle(wire):
     try:
-        wire = sys.stdin.buffer.read(MAX_TRANSPORT_BYTES + 1)
         transport = load_object(wire, max_bytes=MAX_TRANSPORT_BYTES)
         if set(transport) != {'scope', 'http_body'} or not isinstance(transport['scope'], dict):
             raise ValueError('invalid_adapter_transport')
@@ -60,12 +59,29 @@ def main():
         encoded = json.dumps(result, ensure_ascii=False).encode()
         if len(encoded) > MAX_INPUT_BYTES:
             raise ValueError('normalized_output_too_large')
-        sys.stdout.buffer.write(encoded)
+        return encoded
     except UnsupportedProfile:
         sys.exit(3)
     except (ValueError, TypeError, KeyError, RecursionError, AttributeError):
         # Never print exceptions or source values to the app's logs.
         sys.exit(2)
+
+
+def main():
+    if sys.argv[1:] != ["--worker"]:
+        sys.stdout.buffer.write(handle(sys.stdin.buffer.read(MAX_TRANSPORT_BYTES + 1)))
+        return
+    while True:
+        wire = sys.stdin.buffer.readline(MAX_TRANSPORT_BYTES + 2)
+        if not wire:
+            return
+        if not wire.endswith(b"\n") or len(wire) > MAX_TRANSPORT_BYTES + 1:
+            sys.exit(2)
+        # On malformed input terminate the process with the one-shot status.
+        # Never echo adapter exceptions, inputs, or data from a previous scope.
+        sys.stdout.buffer.write(handle(wire[:-1]) + b"\n")
+        sys.stdout.buffer.flush()
+        del wire
 
 
 if __name__ == '__main__':

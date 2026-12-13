@@ -124,3 +124,7 @@ The SOC status poll is a REST operation and does not add an MCP tool. Use a PAT 
 A Search hit's document and chunk give its retrieval provenance. Search rank and semantic similarity grant no graph traversal. SOC can correlate an exact document/chunk pair with the evidence references of a complete current Context result rooted in an already verified source alert. The graph fact must link to one unambiguous current entity. Conflicted, historical, truncated, stale or unmatched observations are retained with uncertainty or excluded from pivots. Use the explicit world-time and knowledge-time filters for historical analysis.
 
 The SOC Planner receives collision-free session handles, bounded excerpts, ranks and returned retrieval metadata. Historical Search results retain their time axis and cannot establish a current pivot. SOC rejects future, stale, conflicting and truncated graph linkage. Only model-visible graph facts are eligible for final structured citations. Citation scope and provenance checks leave semantic judgment to analyst review.
+
+## Local V2 candidate
+
+Use the document version, evidence IDs and field paths in the anchor manifest for generated field support. Do not require a separate graph node for each field. Directional observations, explicit lifecycle entities and historical citations remain distinct. NER values remain review proposals. See the [qualification report](STRUCTURAL_PIPELINE_EFFICIENCY_V2.md).

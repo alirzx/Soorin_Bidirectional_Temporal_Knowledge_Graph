@@ -1,5 +1,7 @@
 # Soorin TKG | Product & Engineering Documentation
 
+[Structural and pipeline efficiency V2](STRUCTURAL_PIPELINE_EFFICIENCY_V2.md) covers the local candidate, comparison and release gates.
+
 [Knowledge efficiency v1](KNOWLEDGE_EFFICIENCY_V1.md) covers app migration 10013, scoped NER previews, embedding budgets, CPU measurements and rollback.
 
 [Unified TKG Access V1](UNIFIED_TKG_ACCESS_V1.md) documents scoped graph readers and the SOC Gateway.

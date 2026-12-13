@@ -1,0 +1,13 @@
+{
+  "key": "destination_address",
+  "label": "destination address",
+  "description": "A security record explicitly reported a destination IP address.",
+  "domains": ["security_event", "security_alert", "splunk_notable"],
+  "ranges": ["ip_address"],
+  "cardinality": "many_to_many",
+  "temporal": "event",
+  "required_provenance": true,
+  "inverse": null,
+  "attributes": ["source_field", "network_scope"],
+  "confidence_policy": "source_observed"
+}

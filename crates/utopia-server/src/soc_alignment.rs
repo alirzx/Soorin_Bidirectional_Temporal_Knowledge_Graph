@@ -5,13 +5,18 @@ use sqlx::PgPool;
 use utopia_core::models::EntityType;
 use uuid::Uuid;
 
-fn vocabulary() -> &'static Value {
+pub(crate) fn vocabulary() -> &'static Value {
     static VOCABULARY: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
     VOCABULARY.get_or_init(|| {
-        serde_json::from_str(include_str!(
+        let mut spec: Value = serde_json::from_str(include_str!(
             "../../../soorin/ontology/soc_ontology_v1.yaml"
         ))
-        .expect("reviewed SOC ontology must be valid JSON")
+        .expect("reviewed SOC ontology must be valid JSON");
+        spec["relation_types"].as_array_mut().unwrap().push(
+            serde_json::from_str(include_str!("../../../soorin/ontology/destination_v2.json"))
+                .expect("reviewed destination signature"),
+        );
+        spec
     })
 }
 
@@ -30,6 +35,74 @@ fn installed(classes: &[EntityType], spec: &Value) -> bool {
                 && class.label == row["label"].as_str().unwrap()
         })
     })
+}
+
+/// Fast path for a document whose endpoint types and exact directed
+/// signatures already have decisions. Read live bindings rather than caching
+/// across ontology edits. Unknown or partially typed signatures fall through.
+pub async fn after_dates(
+    state: &crate::state::AppState,
+    kb: Uuid,
+    doc: Uuid,
+    job: Option<i64>,
+) -> anyhow::Result<()> {
+    let pool = &state.pool;
+    let covered: bool = sqlx::query_scalar(
+        r"SELECT NOT EXISTS (
+          SELECT FROM fact_evidence e JOIN facts f ON f.id=e.fact_id
+          JOIN entities s ON s.id=f.subject_id LEFT JOIN entities o ON o.id=f.object_id
+          WHERE e.document_id=$1 AND f.kb_id=$2 AND f.layer='open' AND f.invalidated_at IS NULL
+          AND (s.type_id IS NULL OR (f.object_id IS NOT NULL AND (
+              o.type_id IS NULL OR NOT EXISTS (
+                SELECT FROM phrase_bindings b WHERE b.kb_id=$2
+                AND b.subject_type_id=s.type_id AND b.object_type_id=o.type_id
+                AND NOT b.object_is_value AND (b.status='bound' OR b.decided_by='person')
+                AND b.phrase=lower(btrim(regexp_replace(f.phrase, '\s+', ' ', 'g')))
+              )
+          )))
+        )",
+    )
+    .bind(doc)
+    .bind(kb)
+    .fetch_one(pool)
+    .await?;
+    if !covered {
+        if !types(pool, kb).await? {
+            // An unconfigured Statements KB still uses the generic workflow.
+            utopia_store::jobs::enqueue_unless_queued(
+                pool,
+                "align_types",
+                serde_json::json!({"kb_id":kb}),
+            )
+            .await?;
+        } else {
+            utopia_store::ontology_regressions::record_human(pool, kb).await?;
+            if phrases(pool, kb).await? {
+                return Ok(());
+            }
+            utopia_store::jobs::enqueue_unless_queued(
+                pool,
+                "align_phrases",
+                serde_json::json!({"kb_id":kb}),
+            )
+            .await?;
+        }
+    }
+    if let (true, Some(id)) = (covered, job) {
+        if let Some(typed) = utopia_store::materialize::try_append_soc(pool, kb, doc).await? {
+            tracing::debug!(%doc,%kb,"soc.incremental_projection");
+            return crate::publish_projection(state, kb, id, typed).await;
+        }
+    }
+    // Never skip projection for an existing signature. The preceding job may
+    // have taken its snapshot before this occurrence committed.
+    utopia_store::jobs::enqueue_unless_queued(
+        pool,
+        utopia_store::phrase_bindings::MATERIALIZE_KIND,
+        serde_json::json!({"kb_id":kb}),
+    )
+    .await?;
+    Ok(())
 }
 
 pub async fn types(pool: &PgPool, kb_id: Uuid) -> anyhow::Result<bool> {

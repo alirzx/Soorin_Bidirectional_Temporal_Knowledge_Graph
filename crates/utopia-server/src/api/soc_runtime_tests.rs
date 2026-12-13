@@ -79,9 +79,7 @@ fn canonical_python_vectors_and_nested_contract_validation() {
 }
 
 async fn install_soc_ontology(pool: &sqlx::PgPool, kb: Uuid) -> anyhow::Result<()> {
-    let ontology: Value = serde_json::from_str(include_str!(
-        "../../../../soorin/ontology/soc_ontology_v1.yaml"
-    ))?;
+    let ontology = crate::soc_alignment::vocabulary();
     let mut types = std::collections::HashMap::new();
     for row in ontology["entity_types"].as_array().unwrap() {
         let id = Uuid::now_v7();
@@ -174,14 +172,14 @@ struct RuntimeFixture {
 }
 
 async fn setup_runtime(pool: &sqlx::PgPool) -> anyhow::Result<RuntimeFixture> {
-    let (org, ws, kb, other_kb, user, source) = (
-        Uuid::now_v7(),
-        Uuid::now_v7(),
-        Uuid::now_v7(),
-        Uuid::now_v7(),
-        Uuid::now_v7(),
-        Uuid::now_v7(),
-    );
+    setup_scoped_runtime(pool, [Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7()]).await
+}
+
+async fn setup_scoped_runtime(
+    pool: &sqlx::PgPool,
+    [ws, kb, source]: [Uuid; 3],
+) -> anyhow::Result<RuntimeFixture> {
+    let (org, other_kb, user) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     sqlx::raw_sql(&format!("INSERT INTO organizations(id,name) VALUES('{org}','soc-runtime-test');
       INSERT INTO workspaces(id,org_id,name) VALUES('{ws}','{org}','soc-runtime-test');
       INSERT INTO users(id,org_id,email,display_name,password_hash) VALUES('{user}','{org}','{user}@synthetic.example','test','unused');
@@ -213,6 +211,8 @@ async fn setup_runtime(pool: &sqlx::PgPool) -> anyhow::Result<RuntimeFixture> {
     })
 }
 
+#[path = "soc_pipeline_tests.rs"]
+mod pipeline_qa;
 #[path = "soc_queue_tests.rs"]
 mod queue;
 
@@ -479,6 +479,15 @@ async fn receipt_replay_materialization_binding_and_tenant_isolation() -> anyhow
         rate_limit.retry_after,
         Some(std::time::Duration::from_secs(2))
     );
+    let failed_charge: i64 =
+        sqlx::query_scalar("SELECT charged_ms FROM soorin_soc_embedding_work WHERE document_id=$1")
+            .bind(doc)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(
+        failed_charge, 12000,
+        "failed dispatch refunded an unverified provider result"
+    );
     let search_path = format!("/api/v1/kbs/{kb}/search");
     let (code, fallback) = call(
         app.clone(),
@@ -642,14 +651,42 @@ async fn receipt_replay_materialization_binding_and_tenant_isolation() -> anyhow
     .unwrap_err();
     assert!(utopia_core::is_terminal(&err));
     assert_eq!(provider.received_requests().await.unwrap().len(), 1);
+    // A replacement can arrive after reservation but before inference
+    // completes. The old version must neither publish nor retain a lease.
     provider.reset().await;
     wiremock::Mock::given(wiremock::matchers::method("POST"))
-        .respond_with(
-            wiremock::ResponseTemplate::new(200)
-                .set_body_json(json!({"data":[{"index":0,"embedding":[1.,0.]}]})),
-        )
-        .mount(&provider)
-        .await;
+        .respond_with(wiremock::ResponseTemplate::new(200)
+            .set_body_json(json!({"data":[{"index":0,"embedding":[0.,1.]}]}))
+            .set_delay(std::time::Duration::from_millis(500)))
+        .mount(&provider).await;
+    let replace = async {
+        tokio::time::timeout(std::time::Duration::from_secs(4), async {
+            while provider.received_requests().await.unwrap().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await?;
+        sqlx::query("UPDATE documents SET sha256=repeat('a',64) WHERE id=$1")
+            .bind(doc).execute(&pool).await?;
+        Ok::<(),anyhow::Error>(())
+    };
+    let (result, replaced) = tokio::join!(
+        crate::soc_embedding::run_with_limits(&state,&document,&config,&client,(6,charged+12250)),
+        replace
+    );
+    replaced?;
+    assert_eq!(result.unwrap_err().to_string(), "soc_embedding_version_changed");
+    let retired: (String, bool, i64, String) = sqlx::query_as(
+        "SELECT w.outcome,w.lease IS NULL AND w.expires_at IS NULL,w.charged_ms,c.embedding_model
+         FROM soorin_soc_embedding_work w JOIN chunks c ON c.id=w.chunk_id WHERE w.document_id=$1")
+         .bind(doc).fetch_one(&pool).await?;
+    assert_eq!(retired, ("failed".into(),true,charged+12250,"obsolete".into()));
+    sqlx::query("UPDATE documents SET sha256=$2 WHERE id=$1").bind(doc).bind(&document.sha256)
+        .execute(&pool).await?;
+    provider.reset().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(wiremock::ResponseTemplate::new(200)
+            .set_body_json(json!({"data":[{"index":0,"embedding":[1.,0.]}]})))
+        .mount(&provider).await;
     // Restore the tested vector's fingerprint for the remaining retrieval tests.
     let settings = utopia_store::settings::get(&pool, ws).await?.unwrap();
     sqlx::query("UPDATE chunks SET embedding_model=$2 WHERE document_id=$1")
@@ -1237,6 +1274,36 @@ async fn receipt_replay_materialization_binding_and_tenant_isolation() -> anyhow
                 .0,
             403 | 404
         ));
+    }
+    // Reproduce a live statement with an already projected relation but a
+    // missing typed citation. A full pass must restore exactly one copy.
+    let pair: (Uuid, Uuid) = sqlx::query_as(
+        "SELECT t.id,e.chunk_id FROM facts t JOIN fact_evidence e ON e.fact_id=t.id
+         JOIN typed_fact_sources src ON src.fact_id=t.id
+         JOIN fact_evidence se ON se.fact_id=src.statement_id AND se.chunk_id=e.chunk_id
+         JOIN chunks c ON c.id=e.chunk_id WHERE t.kb_id=$1 AND t.invalidated_at IS NULL
+           AND c.superseded_at IS NULL AND e.doc_version>1 LIMIT 1",
+    )
+    .bind(kb)
+    .fetch_one(&pool)
+    .await?;
+    sqlx::query("DELETE FROM fact_evidence WHERE fact_id=$1 AND chunk_id=$2")
+        .bind(pair.0)
+        .bind(pair.1)
+        .execute(&pool)
+        .await?;
+    for _ in 0..2 {
+        utopia_store::materialize::materialize(&pool, kb).await?;
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM fact_evidence WHERE fact_id=$1 AND chunk_id=$2"
+            )
+            .bind(pair.0)
+            .bind(pair.1)
+            .fetch_one(&pool)
+            .await?,
+            1
+        );
     }
     // Historical duplicate rows must be explicit conflicts in diagnostics,
     // never hidden behind LIMIT 1 or allowed to satisfy a typed edge by name.

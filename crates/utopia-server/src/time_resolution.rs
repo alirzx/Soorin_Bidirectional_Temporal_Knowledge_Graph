@@ -453,7 +453,16 @@ fn combine(when: Option<Resolved>, ended: Option<Resolved>) -> Resolved {
 
 /// 解析一篇文档的全部时间提及（任务 `resolve_time`）。幂等：再跑一次覆盖上一次的结果，
 /// 所以锚点晚到（改了文档日期、后一块给了期间）时重排一次即可（决定 4 的第一步）
+#[cfg(test)]
 pub async fn resolve_document(state: &AppState, document_id: Uuid) -> anyhow::Result<()> {
+    resolve_job(state, document_id, None).await
+}
+
+pub async fn resolve_job(
+    state: &AppState,
+    document_id: Uuid,
+    job: Option<i64>,
+) -> anyhow::Result<()> {
     let pool = &state.pool;
     let doc = utopia_store::documents::get(pool, document_id).await?;
     if doc.deleted_at.is_some() {
@@ -536,6 +545,9 @@ pub async fn resolve_document(state: &AppState, document_id: Uuid) -> anyhow::Re
     // 2. 提及：同一篇里同样的字在同样的句子里只解释一次
     let mentions = utopia_store::time_mentions::for_document(pool, document_id).await?;
     if mentions.is_empty() {
+        if pushed && crate::soc_embedding::curated(&doc) {
+            crate::soc_alignment::after_dates(state, doc.kb_id, document_id, job).await?;
+        }
         return Ok(());
     }
     // 每条提及所在的那一节里管事的起算点（0064 决定 4）：从它那一块正文里的标题读出所在的
@@ -743,8 +755,13 @@ pub async fn resolve_document(state: &AppState, document_id: Uuid) -> anyhow::Re
         statements_dated = dated,
         "时间提及解析完成"
     );
+    let curated = pushed && crate::soc_embedding::curated(&doc);
+    if curated {
+        crate::soc_alignment::after_dates(state, doc.kb_id, document_id, job).await?;
+    }
     if dated > 0 {
-        if pushed
+        if !curated
+            && pushed
             && doc
                 .external_key
                 .as_deref()

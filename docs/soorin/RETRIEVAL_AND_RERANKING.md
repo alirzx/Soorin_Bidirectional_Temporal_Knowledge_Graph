@@ -166,3 +166,7 @@ model saturation, `search_capacity` for an unavailable foreground permit,
 expiration. HTTP 503, invalid scores and egress rejection have separate
 categories. Neither log stream records query text, document text, raw
 provider bodies, or credentials. See [Server 55 model rollout](SERVER55_PRODUCTION_RELEASE.md).
+
+## Local V2 candidate
+
+The V2 evidence attachment profile retains full field manifests in the lexical corpus. Reranking only scores authorized candidates. Exact identity resolution and historical qualification remain independent of model score. See the [qualification report](STRUCTURAL_PIPELINE_EFFICIENCY_V2.md).
