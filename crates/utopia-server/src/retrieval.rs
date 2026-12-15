@@ -69,18 +69,20 @@ pub async fn hybrid_detailed(
         let chunks =
             utopia_store::documents::chunks_by_ids(&state.pool, kb_id, &ids, as_of).await?;
         let count = chunks.len();
-        return Ok(Retrieval {
-            metadata: serde_json::json!({
+        if count > 0 {
+            return Ok(Retrieval {
+                metadata: serde_json::json!({
                 "schema_version":"soorin.retrieval-metadata.v1","dense_executed":false,
                 "lexical_method":"exact_ip_value","lexical":"exact_ip_value",
                 "reranker_status":"skipped","candidate_count":ids.len(),
                 "retrieved_candidate_count":ids.len(),"unique_candidate_count":ids.len(),
                 "authorized_candidate_count":count,"rerank_candidate_count":0,
                 "rerank_batch_count":0,"fallback_reason":null,
-                "final_order":"record_time_desc","score_type":"exact_value","returned":count
+                "final_order":"document_time_desc","score_type":"exact_value","returned":count
             }),
-            chunks,
-        });
+                chunks,
+            });
+        }
     }
     let lexical = async {
         let started = std::time::Instant::now();
