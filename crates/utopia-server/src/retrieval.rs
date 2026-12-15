@@ -51,6 +51,37 @@ pub async fn hybrid_detailed(
     as_of: Option<chrono::DateTime<chrono::Utc>>,
     embeddings: Option<&mut llm_util::EmbedCache>,
 ) -> AppResult<Retrieval> {
+    // A standalone IP is an exact observable-value query, not an authority
+    // tuple. Return evidence candidates without semantic expansion or merging.
+    if let Ok(ip) = query.trim().parse::<std::net::IpAddr>() {
+        let ids = if top_k == 0 {
+            Vec::new()
+        } else {
+            utopia_store::documents::soc_ip_value_chunks(
+                &state.pool,
+                kb_id,
+                ip,
+                as_of,
+                top_k.min(100) as i64,
+            )
+            .await?
+        };
+        let chunks =
+            utopia_store::documents::chunks_by_ids(&state.pool, kb_id, &ids, as_of).await?;
+        let count = chunks.len();
+        return Ok(Retrieval {
+            metadata: serde_json::json!({
+                "schema_version":"soorin.retrieval-metadata.v1","dense_executed":false,
+                "lexical_method":"exact_ip_value","lexical":"exact_ip_value",
+                "reranker_status":"skipped","candidate_count":ids.len(),
+                "retrieved_candidate_count":ids.len(),"unique_candidate_count":ids.len(),
+                "authorized_candidate_count":count,"rerank_candidate_count":0,
+                "rerank_batch_count":0,"fallback_reason":null,
+                "final_order":"record_time_desc","score_type":"exact_value","returned":count
+            }),
+            chunks,
+        });
+    }
     let lexical = async {
         let started = std::time::Instant::now();
         let result: AppResult<Vec<String>> = async {
