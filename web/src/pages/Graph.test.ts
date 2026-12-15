@@ -19,6 +19,7 @@ vi.hoisted(() => {
 });
 
 import {
+  ipCandidates,
   fmtInterval,
   proofIndentClass,
   PROOF_INDENT_CAP,
@@ -346,4 +347,14 @@ describe("graph entity search", () => {
     expect(loadedConnectedAlerts("ip", nodes, edges, Date.parse("2026-01-02T00:00:00Z"), true)).toBe(1);
     expect(loadedConnectedAlerts("ip", nodes, edges, null, false)).toBe(3);
   });
+});
+
+it("keeps candidate IP navigation separate from snapshot and identity actions", () => {
+  const ip = { ...node("anchor", "ip_address"), name: "192.0.2.1" };
+  const peer = { ...ip, id: "peer" };
+  const rows = [ip, peer, peer, { ...peer, id: "other", name: "192.0.2.10" }, node("alert")];
+  expect(ipCandidates(ip, rows, null)).toEqual([peer]);
+  expect(ipCandidates(ip, rows, 0)).toEqual([]);
+  expect(ipCandidates(node("event"), rows, null)).toEqual([]);
+  expect(ipCandidates(ip, Array.from({ length: 60 }, (_, i) => ({ ...ip, id: String(i) })), null)).toHaveLength(10);
 });

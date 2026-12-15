@@ -174,3 +174,30 @@ The V2 evidence attachment profile retains full field manifests in the lexical c
 ## V2 retrieval measurements and constraints
 
 In the isolated 12-query ranking pilot both cosine and cross-encoder achieved Recall@4 1.0; MRR improved from 0.9167 to 1.0 and nDCG from 0.9385 to 1.0. Batch 8/window 48 took 16.155 s; batch 16/window 48 took 19.247 s. The separate legacy benchmark timed out at a 55 s client limit. Do not equate this pilot with historical-query correctness or tune production deadlines from it alone. The real-model 5K wave completed 25 concurrent search probes. Preserve authorized filtering, explicit fallback metadata, exact identity authority and independent temporal context. NER is disabled in the upcoming deployment. See [V2 qualification](STRUCTURAL_PIPELINE_EFFICIENCY_V2.md).
+
+## Address observations without network scope
+
+A standalone IPv4 or IPv6 query uses its canonical address to look up visible
+IP labels and cited SOC address observations within the authorized KB.
+The reader's access boundary remains the KB. A source ingest token cannot
+read the KB. Document, source, tenant, evidence version and record-time
+filters apply before limiting the exact results. Repeated citations of the
+same chunk count once. Results use version event time with document creation
+as fallback and chunk UUID as the tie-breaker.
+
+A full exact page skips model calls. Partial coverage preserves the exact
+prefix, removes duplicates and fills remaining positions using the normal
+hybrid pipeline. Mixed results use rank_fusion with an exact_ip_then_ order
+prefix. Treat every search result as a candidate. The existing response has
+no per-hit proof marker. Verify the source, role, time and citation before
+relying on a claim. Historical search uses as_of and cannot grant a current
+Recon pivot. Exact identity resolution still requires the original authority.
+
+For a SOC address, the read-only entity detail response uses same_name for
+up to ten independent peers with visible observations sharing a source.
+Graph Workspace shows a dashed candidate panel. Select an entry to open
+its existing neighborhood. Network scopes may differ or be unknown.
+No graph link is stored or drawn. The panel is hidden on valid-time snapshots
+because peer records carry no validity interval. Existing fact intervals,
+history, paginated entity search and graph budgets are unchanged.
+No schema, ontology, ingestion, backfill, model or SOC change is required.

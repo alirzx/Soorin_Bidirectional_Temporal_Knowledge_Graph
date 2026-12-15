@@ -1563,6 +1563,46 @@ async fn receipt_replay_materialization_binding_and_tenant_isolation() -> anyhow
             "preview_ms":latency(&mut preview_ms),"ingest_ms":latency(&mut ingest_ms),
             "materialization_ms":latency(&mut materialization_ms),"context_ms":latency(&mut context_ms)})
         );
+        if builtin && materialize_limit >= 2 {
+            // The curated projection uses internal identity keys and separate
+            // known_as labels. Check both endpoints with a scoped reader.
+            let address = "192.0.2.20";
+            let (status, page) = call(
+                app.clone(),
+                format!("/api/v1/kbs/{kb}/search"),
+                &pat,
+                json!({"q":address,"top_k":2}),
+            )
+            .await?;
+            assert_eq!(status, 200);
+            assert_eq!(page["retrieval"]["score_type"], "exact_value");
+            assert_ne!(
+                page["results"][0]["document_id"],
+                page["results"][1]["document_id"]
+            );
+            let (nodes, _) =
+                utopia_store::graph::search_entities(&pool, kb, address, 20, 0, None).await?;
+            let ips: Vec<_> = nodes
+                .iter()
+                .filter(|n| n.name == address && n.type_key.as_deref() == Some("ip_address"))
+                .collect();
+            assert_eq!(ips.len(), 2);
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get(format!("/api/v1/kbs/{kb}/entities/{}", ips[0].id))
+                        .header("authorization", format!("Bearer {pat}"))
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status().as_u16(), 200);
+            let detail: Value = serde_json::from_slice(
+                &axum::body::to_bytes(response.into_body(), 1_000_000).await?,
+            )?;
+            assert_eq!(detail["same_name"].as_array().unwrap().len(), 1);
+            assert_eq!(detail["same_name"][0]["id"], json!(ips[1].id));
+            assert_ne!(ips[0].id, ips[1].id);
+        }
     }
     // Simulate an older canonical projection of the same original source
     // record, admitted before the receiver knew about the new display alias.
