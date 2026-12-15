@@ -2019,6 +2019,45 @@ pub async fn update_entity(
     Ok((before, after))
 }
 
+/// Candidate navigation only. Both endpoints must have visible observations
+/// from the same authorized source. Limit before computing each node's degree.
+pub async fn ip_observation_peers(
+    pool: &PgPool,
+    kb: Uuid,
+    entity: Uuid,
+    ip: std::net::IpAddr,
+    as_of: Option<chrono::DateTime<chrono::Utc>>,
+) -> AppResult<Vec<GraphNode>> {
+    if !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT FROM soorin_kb_tenants WHERE kb_id=$1)")
+        .bind(kb)
+        .fetch_one(pool)
+        .await?
+    {
+        return same_name_peers(pool, kb, entity, as_of).await;
+    }
+    let rewind = as_of.map(|_| 4);
+    let anchor = if as_of.is_some() { 5 } else { 4 };
+    let sql = format!(
+        "{} , peers AS (
+        SELECT h.ip_id,max(h.observed) AS latest FROM hits h
+        WHERE h.ip_id <>${anchor} AND h.source_id IN
+            (SELECT source_id FROM hits WHERE ip_id=${anchor})
+        GROUP BY h.ip_id ORDER BY latest DESC,h.ip_id LIMIT 10
+    ) {} JOIN peers p ON p.ip_id=e.id WHERE e.kb_id=$1 ORDER BY p.latest DESC,e.id",
+        crate::documents::soc_ip_hits(as_of.is_some()),
+        node_sql(rewind, rewind)
+    );
+    let value = ip.to_string();
+    let mut query = sqlx::query_as(&sql)
+        .bind(kb)
+        .bind(&value)
+        .bind(vec![&value]);
+    if let Some(when) = as_of {
+        query = query.bind(when);
+    }
+    Ok(query.bind(entity).fetch_all(pool).await?)
+}
+
 /// 与给定实体同名（不区分大小写）的其他存活实体——用于改名后提示"是否合并"。
 /// 只报告，不阻断：判定它们是否真是同一个，是人的事。
 /// 同名的那一栏要跟着面板上的滑杆走（0019 / #307）。

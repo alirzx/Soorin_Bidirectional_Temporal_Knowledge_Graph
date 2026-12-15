@@ -2894,6 +2894,18 @@ function ContestedChip({
   );
 }
 
+// Detail peers carry no validity interval. Never present them as facts
+// in a valid-time snapshot, or add them to the canvas expansion budget.
+export function ipCandidates(anchor: GraphNode | undefined, peers: GraphNode[], validAt: number | null) {
+  if (validAt !== null || anchor?.type_key !== "ip_address") return [];
+  const seen = new Set([anchor.id]);
+  return peers.filter((peer) => {
+    if (peer.type_key !== "ip_address" || peer.name !== anchor.name || seen.has(peer.id)) return false;
+    seen.add(peer.id);
+    return true;
+  }).slice(0, 10);
+}
+
 function EntityPanel({
   kbId,
   entityId,
@@ -2977,6 +2989,7 @@ function EntityPanel({
   }, [entityId, intent]);
 
   const e: GraphNode | undefined = detail.data?.entity;
+  const related = ipCandidates(e, detail.data?.same_name ?? [], validAt);
 
   // 实体修正（名字、类型）在弹窗里：面板只展示
   const [editing, setEditing] = useState(false);
@@ -3063,6 +3076,20 @@ function EntityPanel({
           </IconButton>
         </div>
       </div>
+
+      {!editing && related.length > 0 && (
+        <details className="mx-4 mt-2 rounded-control border border-dashed border-line p-2 text-small">
+          <summary className="cursor-pointer font-medium">{S.graph.ipCandidates} ({related.length})</summary>
+          <p className="my-2 text-ink-2">{S.graph.ipScopeHint}</p>
+          <div className="max-h-32 overflow-y-auto">
+            {related.map((peer) => (
+              <Row key={peer.id} onClick={() => onNavigate(peer.id)}>
+                <span className="truncate" title={peer.id}>{peer.name} · {peer.id.slice(-12)}</span>
+              </Row>
+            ))}
+          </div>
+        </details>
+      )}
 
       {editing && e && (
         <EntityDialog
