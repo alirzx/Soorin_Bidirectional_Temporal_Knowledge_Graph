@@ -51,8 +51,9 @@ pub async fn hybrid_detailed(
     as_of: Option<chrono::DateTime<chrono::Utc>>,
     embeddings: Option<&mut llm_util::EmbedCache>,
 ) -> AppResult<Retrieval> {
+    let mut exact = Vec::new();
     // A standalone IP is an exact observable-value query, not an authority
-    // tuple. Return evidence candidates without semantic expansion or merging.
+    // tuple. Skip semantic expansion only when exact evidence fills the page.
     if let Ok(ip) = query.trim().parse::<std::net::IpAddr>() {
         let ids = if top_k == 0 {
             Vec::new()
@@ -69,20 +70,21 @@ pub async fn hybrid_detailed(
         let chunks =
             utopia_store::documents::chunks_by_ids(&state.pool, kb_id, &ids, as_of).await?;
         let count = chunks.len();
-        if count > 0 {
+        if count > 0 && count == top_k {
             return Ok(Retrieval {
                 metadata: serde_json::json!({
-                "schema_version":"soorin.retrieval-metadata.v1","dense_executed":false,
-                "lexical_method":"exact_ip_value","lexical":"exact_ip_value",
-                "reranker_status":"skipped","candidate_count":ids.len(),
-                "retrieved_candidate_count":ids.len(),"unique_candidate_count":ids.len(),
-                "authorized_candidate_count":count,"rerank_candidate_count":0,
-                "rerank_batch_count":0,"fallback_reason":null,
-                "final_order":"document_time_desc","score_type":"exact_value","returned":count
-            }),
+                    "schema_version":"soorin.retrieval-metadata.v1","dense_executed":false,
+                    "lexical_method":"exact_ip_value","lexical":"exact_ip_value",
+                    "reranker_status":"skipped","candidate_count":ids.len(),
+                    "retrieved_candidate_count":ids.len(),"unique_candidate_count":ids.len(),
+                    "authorized_candidate_count":count,"rerank_candidate_count":0,
+                    "rerank_batch_count":0,"fallback_reason":null,
+                    "final_order":"document_time_desc","score_type":"exact_value","returned":count
+                }),
                 chunks,
             });
         }
+        exact = chunks;
     }
     let lexical = async {
         let started = std::time::Instant::now();
@@ -148,6 +150,16 @@ pub async fn hybrid_detailed(
     let ids: Vec<Uuid> = fused.iter().filter_map(|s| s.parse().ok()).collect();
     let mut chunks =
         utopia_store::documents::chunks_by_ids(&state.pool, kb_id, &ids, as_of).await?;
+    // Only the graph-backed prefix is exact. Keep fallback hits out of
+    // that classification and never let the reranker displace the prefix.
+    let prefix = exact.len();
+    let mut unique = ids;
+    if prefix > 0 {
+        chunks.retain(|c| !exact.iter().any(|e| e.id == c.id));
+        unique.extend(exact.iter().map(|e| e.id));
+        unique.sort_unstable();
+        unique.dedup();
+    }
     let authorized = chunks.len();
     tracing::debug!(
         candidate_count = candidate_limit,
@@ -160,6 +172,17 @@ pub async fn hybrid_detailed(
     } else {
         crate::reranker::apply(&state.pool, workspace_id, query, &mut chunks).await?
     };
+    let order = if prefix > 0 {
+        exact.append(&mut chunks);
+        chunks = exact;
+        if authorized == 0 {
+            "document_time_desc".to_owned()
+        } else {
+            format!("exact_ip_then_{}", reranker.order(authorized))
+        }
+    } else {
+        reranker.order(authorized).to_owned()
+    };
     chunks.truncate(top_k);
     let lexical_method = if as_of.is_some() {
         "postgres_versioned_lexical"
@@ -170,11 +193,11 @@ pub async fn hybrid_detailed(
         metadata: serde_json::json!({
             "schema_version":"soorin.retrieval-metadata.v1","dense_executed":dense_executed,
             "lexical_method":lexical_method,"lexical":lexical_method,"reranker_status":reranker.status,
-            "candidate_count":candidate_limit,"retrieved_candidate_count":candidate_limit,
-            "unique_candidate_count":ids.len(),"authorized_candidate_count":authorized,
+            "candidate_count":candidate_limit+prefix,"retrieved_candidate_count":candidate_limit+prefix,
+            "unique_candidate_count":unique.len(),"authorized_candidate_count":authorized+prefix,
             "rerank_candidate_count":reranker.candidates,"rerank_batch_count":reranker.batches,
-            "fallback_reason":reranker.fallback_reason,"final_order":reranker.order(authorized),
-            "score_type":"rank_fusion","returned":chunks.len()
+            "fallback_reason":reranker.fallback_reason,"final_order":order,
+            "score_type":if prefix > 0 && authorized == 0 {"exact_value"} else {"rank_fusion"},"returned":chunks.len()
         }),
         chunks,
     })
