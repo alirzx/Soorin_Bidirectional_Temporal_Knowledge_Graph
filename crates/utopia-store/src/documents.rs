@@ -1709,6 +1709,62 @@ pub async fn vector_search_model(
     Ok(rows.into_iter().map(|(id,)| id).collect())
 }
 
+/// Evidence-backed IP value candidates, not an identity resolution.
+/// Keep distinct IP identities and use the existing record-axis predicates.
+/// The caller must authorize the KB before invoking this read.
+pub async fn soc_ip_value_chunks(
+    pool: &PgPool,
+    kb: Uuid,
+    ip: std::net::IpAddr,
+    as_of: Option<DateTime<Utc>>,
+    limit: i64,
+) -> AppResult<Vec<Uuid>> {
+    let value = ip.to_string();
+    let exact = vec![value.clone()];
+    let rewind = as_of.map(|_| 4);
+    let limit_param = if as_of.is_some() { 5 } else { 4 };
+    let sql = format!(
+        "WITH {matching},
+         ip_entities AS (
+             SELECT e.id FROM entities e JOIN matching m ON m.id=e.id AND m.exact
+             JOIN entity_types t ON t.id=e.type_id AND t.kb_id=e.kb_id
+             WHERE e.kb_id=$1 AND t.key='ip_address' AND {visible}
+         ),
+         hits AS (
+             SELECT DISTINCT c.id, COALESCE(d.doc_time,d.created_at) AS observed
+             FROM ip_entities ip
+             JOIN facts f ON f.kb_id=$1 AND {object}=ip.id
+             JOIN fact_evidence fe ON fe.fact_id=f.id
+             JOIN chunks c ON c.id=fe.chunk_id AND c.kb_id=f.kb_id
+             JOIN documents d ON d.id=c.document_id AND d.kb_id=f.kb_id
+             LEFT JOIN relation_types r ON r.id=f.predicate_id AND r.kb_id=f.kb_id
+             WHERE {held} AND {live} AND {doc_live} AND {evidence_live}
+               AND d.external_key LIKE 'statements:soorin-soc-v%:%'
+               AND (r.key IN ('originated_from','destination_address','had_ip')
+                 OR (f.predicate_id IS NULL AND fe.proposed_predicate IN
+                   ('source address','destination address','reported source address',
+                    'reported destination address','unspecified address')))
+         )
+         SELECT id FROM hits ORDER BY observed DESC,id LIMIT ${limit_param}",
+        matching = crate::names::matching_names(rewind),
+        visible = crate::record_axis::entity_visible_at("e", rewind),
+        object = crate::record_axis::owner_at("f", "object_id", rewind, true),
+        held = crate::record_axis::facts_held_at("f", rewind),
+        live = crate::record_axis::chunk_live_at("c", rewind),
+        doc_live = crate::record_axis::document_live_at("d", rewind),
+        evidence_live = if as_of.is_some() {
+            "fe.recorded_at <= $4"
+        } else {
+            "TRUE"
+        },
+    );
+    let mut query = sqlx::query_scalar(&sql).bind(kb).bind(&value).bind(&exact);
+    if let Some(when) = as_of {
+        query = query.bind(when);
+    }
+    Ok(query.bind(limit.clamp(1, 100)).fetch_all(pool).await?)
+}
+
 /// 按 id 集合取分块（带文档名），保持传入顺序。
 /// Versioned lexical fallback for historical queries. This is PostgreSQL text
 /// ranking, not Tantivy BM25, and it filters the record axis before LIMIT.
