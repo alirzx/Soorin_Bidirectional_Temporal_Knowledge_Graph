@@ -939,6 +939,8 @@ export const en = {
     snapshotPlayback: "Playback preview from loaded data",
     searchEmpty: "No matching entities",
     searchRetry: "Search failed. Retry",
+    ipCandidates: "Related IP observations",
+    ipScopeHint: "Up to 10 candidates with the same address. Network scope may be unknown or different. Open a neighborhood to inspect its evidence.",
     unnamedEntity: "Unnamed entity",
     loadedConnectedAlerts: (n: number) => `${n} connected alerts loaded`,
     neighborhoodCapped: (n: number) => `Neighborhood limit reached (${n} entities). Search to open another entity.`,
