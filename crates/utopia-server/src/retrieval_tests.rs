@@ -272,3 +272,150 @@ async fn historical_search_keeps_live_candidates_before_limiting_results() -> an
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn ip_observations_are_candidates_with_partial_hybrid_coverage() -> anyhow::Result<()> {
+    use utopia_store::{documents::soc_ip_value_chunks, graph::ip_observation_peers};
+    let Some(f) = fixture().await? else {
+        return Ok(());
+    };
+    let kb = f.kb;
+    let src = Uuid::now_v7();
+    let ty = Uuid::now_v7();
+    let value = "2001:0db8:0:0::1";
+    let ip = value.parse()?;
+    sqlx::raw_sql(&format!("
+        INSERT INTO soorin_kb_tenants(kb_id,tenant_id,source_system,source_instance) VALUES('{kb}','lab','splunk','qa');
+        INSERT INTO sources(id,kb_id,name) VALUES('{src}','{kb}','fixture');
+        INSERT INTO entity_types(id,kb_id,key,label) VALUES('{ty}','{kb}','ip_address','IP');
+    ")).execute(&f.pool).await?;
+    let mut identities = vec![];
+    let mut chunks = vec![];
+    for i in 0..14 {
+        let entity = Uuid::now_v7();
+        let subject = Uuid::now_v7();
+        let fact = Uuid::now_v7();
+        let doc = Uuid::now_v7();
+        let chunk = Uuid::now_v7();
+        let role = if i % 2 == 0 {
+            "originated from"
+        } else {
+            "destination address"
+        };
+        let address = if i == 13 {
+            "2001:db8::10"
+        } else {
+            "2001:db8::1"
+        };
+        sqlx::raw_sql(&format!("
+        INSERT INTO entities(id,kb_id,canonical_name) VALUES('{subject}','{kb}','event-{i}');
+        INSERT INTO entities(id,kb_id,canonical_name,type_id) VALUES('{entity}','{kb}','{address}','{ty}');
+        INSERT INTO documents(id,kb_id,filename,sha256,source_id,external_key)
+        VALUES('{doc}','{kb}','example',repeat(md5('{doc}'),2),'{src}','statements:soorin-soc-v2:lab:{i}');
+        INSERT INTO chunks(id,kb_id,document_id,seq,text) VALUES('{chunk}','{kb}','{doc}',0,'{address}');
+        INSERT INTO facts(id,kb_id,subject_id,object_id,layer,phrase) VALUES('{fact}','{kb}','{subject}','{entity}','open','{role}');
+        INSERT INTO fact_evidence(fact_id,chunk_id,document_id,doc_version,proposed_predicate)
+        VALUES('{fact}','{chunk}','{doc}',1,'{role}');")).execute(&f.pool).await?;
+        identities.push(entity);
+        chunks.push(chunk);
+    }
+    let before = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&f.pool)
+        .await?;
+    let start = std::time::Instant::now();
+    let hits = soc_ip_value_chunks(&f.pool, kb, ip, None, 100).await?;
+    eprintln!("ip lookup {:?} candidates={}", start.elapsed(), hits.len());
+    assert_eq!(hits.len(), 13);
+    assert!(!hits.contains(&chunks[13]));
+    assert_eq!(
+        soc_ip_value_chunks(&f.pool, kb, ip, None, 2).await?,
+        hits[..2]
+    );
+    assert!(soc_ip_value_chunks(&f.pool, Uuid::now_v7(), ip, None, 10)
+        .await?
+        .is_empty());
+    let peers = ip_observation_peers(&f.pool, kb, identities[0], ip, Some(before)).await?;
+    assert_eq!(peers.len(), 10);
+    assert!(peers.iter().all(|n| identities[1..13].contains(&n.id)));
+    sqlx::query("UPDATE chunks SET superseded_at=clock_timestamp() WHERE id=ANY($1)")
+        .bind(&chunks[1..12])
+        .execute(&f.pool)
+        .await?;
+    sqlx::query("UPDATE facts SET invalidated_at=clock_timestamp() WHERE object_id=$1")
+        .bind(identities[12])
+        .execute(&f.pool)
+        .await?;
+    assert!(ip_observation_peers(&f.pool, kb, identities[0], ip, None)
+        .await?
+        .is_empty());
+    assert_eq!(
+        soc_ip_value_chunks(&f.pool, kb, ip, Some(before), 100).await?,
+        hits
+    );
+    let server = MockServer::start().await;
+    f.point_embeddings_at(&server).await?;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"data":[{"index":0,"embedding":[1.,0.,0.,0.]}]})),
+        )
+        .mount(&server)
+        .await;
+    let result = super::hybrid_detailed(&f.state, kb, f.ws, value, 3, None, None).await?;
+    assert_eq!(result.chunks[0].id, chunks[0]);
+    assert!(result.chunks.iter().any(|c| c.id == f.a));
+    assert_eq!(result.metadata["score_type"], "rank_fusion");
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM facts WHERE kb_id=$1")
+            .bind(kb)
+            .fetch_one(&f.pool)
+            .await?,
+        14
+    );
+    let full = super::hybrid_detailed(&f.state, kb, f.ws, value, 1, None, None).await?;
+    assert_eq!(full.metadata["score_type"], "exact_value");
+    assert_eq!(full.metadata["dense_executed"], false);
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+
+    // Independent IPv4 observations under another source may be searched
+    // by a KB reader but cannot become peers of this source's anchor.
+    let other = Uuid::now_v7();
+    let v4 = "192.0.2.1".parse()?;
+    sqlx::raw_sql(&format!("
+        INSERT INTO sources(id,kb_id,name) VALUES('{other}','{kb}','another');
+        UPDATE entities SET canonical_name='192.0.2.1' WHERE id IN ('{}','{}');
+        UPDATE documents SET source_id='{other}' WHERE id=(SELECT document_id FROM chunks WHERE id='{}');",
+        identities[0],identities[13],chunks[13])).execute(&f.pool).await?;
+    assert_eq!(
+        soc_ip_value_chunks(&f.pool, kb, v4, None, 10).await?.len(),
+        2
+    );
+    assert!(ip_observation_peers(&f.pool, kb, identities[0], v4, None)
+        .await?
+        .is_empty());
+    sqlx::query(
+        "UPDATE documents SET external_key='statements:soorin-soc-v2:other:abc' WHERE source_id=$1",
+    )
+    .bind(other)
+    .execute(&f.pool)
+    .await?;
+    assert_eq!(
+        soc_ip_value_chunks(&f.pool, kb, v4, None, 10).await?,
+        vec![chunks[0]]
+    );
+    assert!(
+        soc_ip_value_chunks(&f.pool, kb, "192.0.2.10".parse()?, None, 10)
+            .await?
+            .is_empty()
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM entities WHERE kb_id=$1 AND merged_into IS NOT NULL"
+        )
+        .bind(kb)
+        .fetch_one(&f.pool)
+        .await?,
+        0
+    );
+    f.cleanup().await
+}

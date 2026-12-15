@@ -847,6 +847,8 @@ export const zh: Strings = {
     snapshotPlayback: "基于已加载数据的播放预览",
     searchEmpty: "没有匹配的实体",
     searchRetry: "搜索失败，重试",
+    ipCandidates: "相关 IP 观测",
+    ipScopeHint: "最多显示 10 个地址相同的候选实体。网络范围可能未知或不同。打开邻域查看证据。",
     unnamedEntity: "未命名实体",
     loadedConnectedAlerts: (n: number) => `已加载 ${n} 个关联告警`,
     neighborhoodCapped: (n: number) => `邻域已达 ${n} 个实体的上限。可搜索并打开其他实体。`,
