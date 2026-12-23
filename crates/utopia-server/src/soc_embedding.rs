@@ -159,9 +159,9 @@ pub(crate) async fn run_with_limits(
     let model = vectors::identity(settings);
     let source = doc.source_id.context("missing SOC source")?;
     let scope: Option<(String, String, String)> = sqlx::query_as(
-        "SELECT tenant_id,source_system,source_instance FROM soorin_kb_tenants WHERE kb_id=$1",
+        "SELECT tenant_id,source_system,source_instance FROM soorin_effective_source_authorities WHERE source_id=$1",
     )
-    .bind(doc.kb_id)
+    .bind(source)
     .fetch_optional(pool)
     .await?;
     // Only the pinned CPU profile defines a stable encoding across occurrences.

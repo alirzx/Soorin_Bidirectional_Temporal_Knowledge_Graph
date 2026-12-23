@@ -353,6 +353,14 @@ async fn admit(
     {
         return Err(AppError::Unauthorized.into());
     }
+    if !trusted_curated {
+        let managed_connector: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM soorin_source_authorities WHERE source_id=$1 AND connector_id IS NOT NULL)")
+            .bind(source_id).fetch_one(&state.pool).await?;
+        if managed_connector {
+            return Err(AppError::Forbidden.into());
+        }
+    }
     let started = std::time::Instant::now();
     tracing::debug!(%source_id, kb_id=%source.kb_id, "soc.received");
     super::soc_event_validation::storage_policy(
@@ -366,9 +374,9 @@ async fn admit(
         return Err(AppError::Conflict("native SOC receipts require a dedicated empty Statements source; preserve existing source documents".into()).into());
     }
     let binding: Option<(String, String, String)> = sqlx::query_as(
-        "SELECT tenant_id,source_system,source_instance FROM soorin_kb_tenants WHERE kb_id=$1",
+        "SELECT tenant_id,source_system,source_instance FROM soorin_effective_source_authorities e WHERE source_id=$1 AND NOT EXISTS(SELECT 1 FROM soorin_workspace_kbs w WHERE w.kb_id=e.kb_id AND NOT w.active) AND NOT EXISTS(SELECT 1 FROM soorin_source_authorities a WHERE a.source_id=e.source_id AND NOT a.active)",
     )
-    .bind(source.kb_id)
+    .bind(source_id)
     .fetch_optional(&state.pool)
     .await?;
     if !binding.is_some_and(|(tenant, system, instance)| {
@@ -389,6 +397,10 @@ async fn admit(
         })
         .transpose()?;
     let mut tx = state.pool.begin().await?;
+    // A retirement that wins this lock must also win against in-flight normalization.
+    let enabled: Option<bool> = sqlx::query_scalar("SELECT w.active AND a.active FROM soorin_workspace_kbs w JOIN soorin_source_authorities a USING(kb_id) WHERE w.kb_id=$1 AND a.source_id=$2 FOR SHARE OF w,a")
+        .bind(source.kb_id).bind(source_id).fetch_optional(&mut *tx).await?;
+    if enabled == Some(false) {return Err(AppError::NotFound.into());}
     // Serialize admission of revisions for this source record, including ordinary writers.
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1),hashtext($2))")
         .bind(source_id.to_string())
@@ -1254,6 +1266,9 @@ pub async fn status(
     reader: super::documents_routes::DocumentReader,
     Path((kb, id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<Json<Value>> {
+    if reader.pat.is_some() && sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM soorin_workspace_kbs WHERE kb_id=$1 AND NOT active)").bind(kb).fetch_one(&state.pool).await? {
+        return Err(AppError::NotFound.into());
+    }
     let role = match reader.pat {
         Some(ref pat) if pat.receipt_only() && pat.covers(kb) => Role::Viewer,
         Some(_) => return Err(AppError::Forbidden.into()),

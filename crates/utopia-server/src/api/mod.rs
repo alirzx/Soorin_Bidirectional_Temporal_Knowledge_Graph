@@ -25,6 +25,7 @@ pub(crate) mod rule_routes;
 mod search_routes;
 mod settings_routes;
 mod soc_curated;
+mod soc_provision;
 pub(crate) use soc_curated::ner::check_config as check_ner_config;
 mod soc_event_validation;
 pub(crate) mod soc_ingestion;
@@ -41,7 +42,7 @@ mod tools_graph;
 mod workspaces;
 
 use axum::extract::DefaultBodyLimit;
-use axum::http::{header, HeaderValue, Method};
+use axum::http::{HeaderValue, Method, header};
 use axum::routing::{any, get, patch, post, put};
 use axum::{Json, Router};
 use serde_json::json;
@@ -109,6 +110,15 @@ fn with_static_files(mut app: Router, web_dist: &str) -> Router {
 pub fn router(state: AppState, cfg: &AppConfig) -> Router {
     let api = Router::new()
         .route("/health", get(health))
+        .route("/kbs/{id}/soc/credential", get(soc_provision::credential))
+        .route(
+            "/workspaces/{id}/soc/kbs/{soc}",
+            put(soc_provision::workspace),
+        )
+        .route(
+            "/kbs/{kb}/soc/workspaces/{soc}/sources/{connector}",
+            put(soc_provision::source),
+        )
         .route(
             "/workspaces/{id}/settings/embedding/backfill",
             post(soc_settings::backfill),

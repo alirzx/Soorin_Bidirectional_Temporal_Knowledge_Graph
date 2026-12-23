@@ -91,6 +91,7 @@ pub async fn create(
     Json(body): Json<CreateBody>,
 ) -> ApiResult<Json<serde_json::Value>> {
     require_kb(&state, &user, kb_id, Role::Editor).await?;
+    super::soc_provision::unmanaged(&state,kb_id).await?;
     validate_rss_config(&body.kind, &body.config)?;
     let source = utopia_store::sources::create(
         &state.pool,
@@ -149,6 +150,7 @@ pub async fn get_token(
     Path((kb_id, source_id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<Json<serde_json::Value>> {
     require_kb(&state, &user, kb_id, Role::Editor).await?;
+    super::soc_provision::unmanaged(&state,kb_id).await?;
     let source = source_in_kb(&state, kb_id, source_id).await?;
     if !has_push_token(&source) {
         return Err(utopia_core::AppError::NotFound.into());
@@ -163,6 +165,7 @@ pub async fn rotate_token(
     Path((kb_id, source_id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<Json<serde_json::Value>> {
     require_kb(&state, &user, kb_id, Role::Editor).await?;
+    super::soc_provision::unmanaged(&state,kb_id).await?;
     let source = source_in_kb(&state, kb_id, source_id).await?;
     if !has_push_token(&source) {
         return Err(utopia_core::AppError::NotFound.into());
@@ -234,6 +237,7 @@ pub async fn update(
     Json(body): Json<UpdateBody>,
 ) -> ApiResult<Json<serde_json::Value>> {
     require_kb(&state, &user, kb_id, Role::Editor).await?;
+    super::soc_provision::unmanaged(&state,kb_id).await?;
     let existing = source_in_kb(&state, kb_id, source_id).await?;
     // 凭据只进不出：响应从不回显，表单留空 / 没传 = 保留库里原值
     let mut config = body.config;
@@ -275,6 +279,7 @@ pub async fn cleanup_missing(
     Path((kb_id, source_id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<Json<serde_json::Value>> {
     require_kb(&state, &user, kb_id, Role::Editor).await?;
+    super::soc_provision::unmanaged(&state,kb_id).await?;
     source_in_kb(&state, kb_id, source_id).await?;
     let ids = utopia_store::documents::list_missing(&state.pool, source_id).await?;
     for id in &ids {
@@ -302,6 +307,7 @@ pub async fn delete(
     Path((kb_id, source_id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<Json<serde_json::Value>> {
     require_kb(&state, &user, kb_id, Role::Editor).await?;
+    super::soc_provision::unmanaged(&state,kb_id).await?;
     // Memory 来源常驻：记忆空间不因来源整理而蒸发（记忆文档本身可在 Library 删除）
     let source = source_in_kb(&state, kb_id, source_id).await?;
     if source.kind == utopia_store::memory::MEMORY_SOURCE_KIND {
@@ -344,6 +350,7 @@ pub async fn sync_now(
     Path((kb_id, source_id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<Json<serde_json::Value>> {
     require_kb(&state, &user, kb_id, Role::Editor).await?;
+    super::soc_provision::unmanaged(&state,kb_id).await?;
     source_in_kb(&state, kb_id, source_id).await?;
     let queued = utopia_store::sources::mark_queued(&state.pool, source_id).await?;
     if queued {
@@ -397,6 +404,7 @@ pub async fn ingest(
     Json(body): Json<IngestBody>,
 ) -> ApiResult<Json<serde_json::Value>> {
     require_kb(&state, &user, kb_id, Role::Editor).await?;
+    super::soc_provision::unmanaged(&state,kb_id).await?;
     if body.deleted {
         return Err(utopia_core::AppError::Validation(
             "tombstones need identity tracking — push to an api source instead".into(),
@@ -520,6 +528,8 @@ pub async fn push(
         return Err(utopia_core::AppError::Unauthorized.into());
     }
 
+    let managed:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM soorin_workspace_kbs WHERE kb_id=$1)").bind(source.kb_id).fetch_one(&state.pool).await?;
+    if managed {return Err(utopia_core::AppError::Forbidden.into());}
     let run = utopia_store::sources::start_run(&state.pool, source.id).await?;
     match handle_push(&state, &source, &bytes).await {
         Ok(action) => {
@@ -576,6 +586,13 @@ pub async fn push_statements(
         .ok_or(utopia_core::AppError::Unauthorized)?;
     if !push_key_matches(source.ingest_token.as_deref(), token) {
         return Err(utopia_core::AppError::Unauthorized.into());
+    }
+
+    let managed_connector: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM soorin_workspace_kbs WHERE kb_id=$1)")
+        .bind(source.kb_id).fetch_one(&state.pool).await?;
+    if managed_connector {
+        return Err(utopia_core::AppError::Forbidden.into());
     }
 
     let run = utopia_store::sources::start_run(&state.pool, source.id).await?;
@@ -803,6 +820,7 @@ pub async fn re_extract(
     Path((kb_id, source_id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<Json<serde_json::Value>> {
     require_kb(&state, &user, kb_id, Role::Editor).await?;
+    super::soc_provision::unmanaged(&state,kb_id).await?;
     let source = utopia_store::sources::get(&state.pool, source_id).await?;
     if source.kb_id != kb_id {
         return Err(utopia_core::AppError::NotFound.into());
