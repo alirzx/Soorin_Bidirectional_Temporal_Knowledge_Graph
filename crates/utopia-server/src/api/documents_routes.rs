@@ -148,8 +148,12 @@ pub(crate) async fn require_reader_kb(
     }
     utopia_store::access::require_kb(&state.pool, &reader.user, kb_id, Role::Viewer).await?;
     if let Some(pat) = &reader.pat {
-        let suspended: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM soorin_workspace_kbs WHERE kb_id=$1 AND NOT active)")
-            .bind(kb_id).fetch_one(&state.pool).await?;
+        let suspended: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM soorin_workspace_kbs WHERE kb_id=$1 AND NOT active)",
+        )
+        .bind(kb_id)
+        .fetch_one(&state.pool)
+        .await?;
         if suspended || !pat.covers(kb_id) {
             return Err(AppError::NotFound.into());
         }
@@ -253,7 +257,7 @@ pub async fn upload(
     mut multipart: Multipart,
 ) -> ApiResult<Json<serde_json::Value>> {
     utopia_store::access::require_kb(&state.pool, &user, kb_id, Role::Editor).await?;
-    super::soc_provision::unmanaged(&state,kb_id).await?;
+    super::soc_provision::unmanaged(&state, kb_id).await?;
     let target_source = match q.source {
         Some(sid) => {
             let src = utopia_store::sources::get(&state.pool, sid).await?;
@@ -401,7 +405,7 @@ pub async fn retry_failed(
     Query(q): Query<DocsQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
     utopia_store::access::require_kb(&state.pool, &user, kb_id, Role::Editor).await?;
-    super::soc_provision::unmanaged(&state,kb_id).await?;
+    super::soc_provision::unmanaged(&state, kb_id).await?;
     let ids =
         utopia_store::documents::failed_ids(&state.pool, kb_id, parse_scope(q.source.as_deref()))
             .await?;

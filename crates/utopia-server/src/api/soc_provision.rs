@@ -1,12 +1,12 @@
 //! Transactional, identity-based provisioning by the explicitly configured SOC principal.
 use crate::{auth::AuthUser, error::ApiResult, state::AppState};
 use axum::{
-    Json,
     extract::{Path, State},
+    Json,
 };
 use serde::Deserialize;
-use serde_json::{Value, json};
-use utopia_core::{AppError, models::Role};
+use serde_json::{json, Value};
+use utopia_core::{models::Role, AppError};
 use uuid::Uuid;
 
 #[derive(Deserialize)]

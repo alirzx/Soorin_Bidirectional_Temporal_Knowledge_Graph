@@ -400,7 +400,9 @@ async fn admit(
     // A retirement that wins this lock must also win against in-flight normalization.
     let enabled: Option<bool> = sqlx::query_scalar("SELECT w.active AND a.active FROM soorin_workspace_kbs w JOIN soorin_source_authorities a USING(kb_id) WHERE w.kb_id=$1 AND a.source_id=$2 FOR SHARE OF w,a")
         .bind(source.kb_id).bind(source_id).fetch_optional(&mut *tx).await?;
-    if enabled == Some(false) {return Err(AppError::NotFound.into());}
+    if enabled == Some(false) {
+        return Err(AppError::NotFound.into());
+    }
     // Serialize admission of revisions for this source record, including ordinary writers.
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1),hashtext($2))")
         .bind(source_id.to_string())
@@ -1266,7 +1268,14 @@ pub async fn status(
     reader: super::documents_routes::DocumentReader,
     Path((kb, id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<Json<Value>> {
-    if reader.pat.is_some() && sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM soorin_workspace_kbs WHERE kb_id=$1 AND NOT active)").bind(kb).fetch_one(&state.pool).await? {
+    if reader.pat.is_some()
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM soorin_workspace_kbs WHERE kb_id=$1 AND NOT active)",
+        )
+        .bind(kb)
+        .fetch_one(&state.pool)
+        .await?
+    {
         return Err(AppError::NotFound.into());
     }
     let role = match reader.pat {
