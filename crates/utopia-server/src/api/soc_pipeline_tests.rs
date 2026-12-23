@@ -22,7 +22,8 @@ async fn structural_pipeline_http() -> anyhow::Result<()> {
     );
     let mode = std::env::var("SOORIN_QA_PROVIDER")?;
     let real = mode == "pinned";
-    let soc = mode == "soc";
+    let provision = mode == "provision";
+    let soc = mode == "soc" || provision;
     let provider = if real {
         assert!(std::env::var_os("UTOPIA_MODEL_TEST_MODE").is_none());
         None
@@ -85,12 +86,25 @@ async fn structural_pipeline_http() -> anyhow::Result<()> {
         fixtures.push(f);
     }
     let st = fixtures[0].state.clone();
+    if provision {
+        let admin = std::env::var("UTOPIA_SOC_PROVISIONER_USER_ID")?.parse::<Uuid>()?;
+        let f = &fixtures[0];
+        sqlx::query("INSERT INTO users(id,org_id,email,display_name,password_hash) VALUES($1,$2,'test@synthetic.invalid','test','unused')")
+            .bind(admin).bind(f.org).execute(&pool).await?;
+        sqlx::query("INSERT INTO memberships(user_id,workspace_id,role) VALUES($1,$2,'admin')")
+            .bind(admin)
+            .bind(f.ws)
+            .execute(&pool)
+            .await?;
+        utopia_core::secrets::init(utopia_core::secrets::generate_key());
+        access = vec![json!({"workspace":f.ws,"session":crate::auth::issue_token(&st,admin)?})];
+    }
     let app = router(st.clone(), &fixtures[0].cfg);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
     let http = tokio::spawn(async move { axum::serve(listener, app).await });
     let capacity = st.worker_concurrency.clone();
-    capacity.store(4, Ordering::Release);
+    capacity.store(if provision { 1 } else { 4 }, Ordering::Release);
     let begin = Instant::now();
     let worker = tokio::spawn(utopia_store::jobs::run_worker(
         pool.clone(),
@@ -121,7 +135,11 @@ async fn structural_pipeline_http() -> anyhow::Result<()> {
         cmd
     };
     let mut child = driver
-        .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+        .current_dir(
+            std::env::var_os("UTOPIA_SOC_PYTHON_ROOT")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")),
+        )
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .stdin(std::process::Stdio::piped())
         .kill_on_drop(true)
@@ -131,7 +149,7 @@ async fn structural_pipeline_http() -> anyhow::Result<()> {
         .take()
         .unwrap()
         .write_all(&serde_json::to_vec(
-            &json!({"access":access,"port":port,"real":real}),
+            &json!({"access":access,"port":port,"real":real,"provision":provision}),
         )?)
         .await?;
     let mut guard = false;

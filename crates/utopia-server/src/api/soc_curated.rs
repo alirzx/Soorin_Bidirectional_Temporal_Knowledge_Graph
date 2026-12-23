@@ -37,9 +37,9 @@ async fn normalize(
         return Err(AppError::Validation("soc_input_too_large".into()).into());
     }
     let (tenant, system, instance): (String, String, String) = sqlx::query_as(
-        "SELECT tenant_id,source_system,source_instance FROM soorin_kb_tenants WHERE kb_id=$1",
+        "SELECT tenant_id,source_system,source_instance FROM soorin_effective_source_authorities e WHERE source_id=$1 AND NOT EXISTS(SELECT 1 FROM soorin_workspace_kbs w WHERE w.kb_id=e.kb_id AND NOT w.active) AND NOT EXISTS(SELECT 1 FROM soorin_source_authorities a WHERE a.source_id=e.source_id AND NOT a.active)",
     )
-    .bind(source.kb_id)
+    .bind(source_id)
     .fetch_optional(&state.pool)
     .await?
     .ok_or(AppError::NotFound)?;

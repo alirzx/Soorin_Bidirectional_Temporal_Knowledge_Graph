@@ -28,3 +28,5 @@ The route schemas and graph limits carry forward. Native session metadata report
 The PostgreSQL application regression uses two synthetic KBs. It checks matching native and reader responses, evidence ownership, rejected writes, revocation and expiry. The gateway smoke uses independently bound synthetic CAO and Demo records. Record the two candidate SHAs and effective runtime revisions before approving a release.
 
 Use the current source runner and the existing isolated CPU-model services. The graph-access feature requires rebuilding the TKG app and the affected SOC API and web components. Compatible CPU images and verified read-only caches can be reused. Native browser login remains available at the approved TKG endpoint. Production uses the existing internal `aisoc-tkg` network and `SOORIN_VOLUME_MODE=preserve`. Review the [preserved-state release runbook](SERVER55_GRAPH_QUALITY_RELEASE_RUNBOOK.md) before changing any deployment.
+
+For managed workspaces use the [connector authority and credential contract](AGENTIC_SOC_INTEGRATION_V1.md#managed-workspaces). Legacy KB-wide authority alone cannot authorize arbitrary new sources.

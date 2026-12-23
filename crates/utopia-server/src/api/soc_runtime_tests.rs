@@ -1,10 +1,10 @@
 //! Real DB/API tests: never run against a user knowledge base.
 use super::*;
 use axum::{
-    body::{to_bytes, Body},
+    body::{Body, to_bytes},
     http::Request,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -889,20 +889,24 @@ async fn receipt_replay_materialization_binding_and_tenant_isolation() -> anyhow
     )
     .await?;
     assert_eq!(status, 200, "{old_context}");
-    assert!(!old_context["evidence_references"]
-        .as_array()
-        .unwrap()
-        .is_empty());
+    assert!(
+        !old_context["evidence_references"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
     // A later evidence attachment cannot be substituted into the old snapshot.
     sqlx::query("UPDATE fact_evidence SET recorded_at=$2 WHERE fact_id IN (SELECT id FROM facts WHERE kb_id=$1)").bind(kb).bind(now+chrono::Duration::days(1)).execute(&pool).await?;
     let (status, old_context) =
         call(app.clone(), context_path.clone(), &session, historical).await?;
     assert_eq!(status, 200);
     assert_eq!(old_context["retrieval_status"], "partial");
-    assert!(old_context["evidence_references"]
-        .as_array()
-        .unwrap()
-        .is_empty());
+    assert!(
+        old_context["evidence_references"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
     let (status, old_entity) = call(
         app.clone(),
         context_path,
@@ -911,10 +915,12 @@ async fn receipt_replay_materialization_binding_and_tenant_isolation() -> anyhow
     )
     .await?;
     assert_eq!(status, 200);
-    assert!(old_entity["resolved_entities"]
-        .as_array()
-        .unwrap()
-        .is_empty());
+    assert!(
+        old_entity["resolved_entities"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
     let (_, replay) = call(
         app.clone(),
         format!("/api/v1/sources/{source}/knowledge-events"),
@@ -1063,9 +1069,10 @@ async fn receipt_replay_materialization_binding_and_tenant_isolation() -> anyhow
         let result: Value = serde_json::from_slice(&bytes)?;
         let list = result["receipts"].as_array().unwrap();
         assert_eq!(list.len(), expected);
-        assert!(list
-            .iter()
-            .any(|row| row["receipt_id"] == json!(synthetic_id)));
+        assert!(
+            list.iter()
+                .any(|row| row["receipt_id"] == json!(synthetic_id))
+        );
     }
     let app = router(state.clone(), &cfg);
     // The curated ingest route creates the same native receipt and preserves
@@ -1101,12 +1108,14 @@ async fn receipt_replay_materialization_binding_and_tenant_isolation() -> anyhow
     assert_eq!(first["receipt_id"], duplicate["receipt_id"]);
     assert_eq!(first["job_id"], duplicate["job_id"]);
     let receipt_id: Uuid = first["receipt_id"].as_str().unwrap().parse()?;
-    assert!(utopia_core::is_deferred(
-        &soc_ingestion::process(&state, receipt_id)
-            .await
-            .unwrap_err()
-    )
-    .is_some());
+    assert!(
+        utopia_core::is_deferred(
+            &soc_ingestion::process(&state, receipt_id)
+                .await
+                .unwrap_err()
+        )
+        .is_some()
+    );
     let (_, detail) = receipt_diagnostic(app.clone(), kb, receipt_id, &session).await?;
     let document: Uuid = detail["document"]["document_id"]
         .as_str()
@@ -1123,10 +1132,12 @@ async fn receipt_replay_materialization_binding_and_tenant_isolation() -> anyhow
         .search
         .search(&kb.to_string(), "password spray detection", 100)?;
     assert!(hits.iter().any(|hit| hit.chunk_id == chunk.to_string()));
-    assert!(state
-        .search
-        .search(&other_kb.to_string(), "password spray detection", 100)?
-        .is_empty());
+    assert!(
+        state
+            .search
+            .search(&other_kb.to_string(), "password spray detection", 100)?
+            .is_empty()
+    );
     crate::extraction::extract_document(&state, document, Default::default()).await?;
     crate::soc_alignment::types(&pool, kb).await?;
     crate::soc_alignment::phrases(&pool, kb).await?;
@@ -1371,11 +1382,13 @@ async fn receipt_replay_materialization_binding_and_tenant_isolation() -> anyhow
     assert_eq!(resolution["status"], "ambiguous");
     assert_eq!(resolution["automatic"], false);
     assert!(resolution["candidates"][0]["entity_id"].is_null());
-    assert!(conflicted["relations"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|r| r["binding"]["evidence_link_status"] == false));
+    assert!(
+        conflicted["relations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["binding"]["evidence_link_status"] == false)
+    );
     {
         let path = std::env::var_os("AISOC_TKG_TEST_CURATED_CORPUS");
         let builtin = path.is_none();
@@ -1689,5 +1702,128 @@ async fn receipt_replay_materialization_binding_and_tenant_isolation() -> anyhow
         .bind(org)
         .execute(&pool)
         .await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated disposable database and synthetic provisioner UUID"]
+async fn workspace_provisioning_authority() -> anyhow::Result<()> {
+    let url = utopia_store::test_db::url().expect("explicit disposable database");
+    let parsed: sqlx::postgres::PgConnectOptions = url.parse()?;
+    assert_eq!(parsed.get_database(), Some("soorin_provision_qa"));
+    let pool = sqlx::PgPool::connect(&url).await?;
+    let f = setup_runtime(&pool).await?;
+    let admin = std::env::var("UTOPIA_SOC_PROVISIONER_USER_ID")?.parse::<Uuid>()?;
+    sqlx::query("INSERT INTO users(id,org_id,email,display_name,password_hash) VALUES($1,$2,'test@synthetic.invalid','test','unused')")
+        .bind(admin).bind(f.org).execute(&pool).await?;
+    sqlx::query("INSERT INTO memberships(user_id,workspace_id,role) VALUES($1,$2,'admin')")
+        .bind(admin)
+        .bind(f.ws)
+        .execute(&pool)
+        .await?;
+    utopia_core::secrets::init(utopia_core::secrets::generate_key());
+    let app = router(f.state.clone(), &f.cfg);
+    let jwt = crate::auth::issue_token(&f.state, admin)?;
+    let other = crate::auth::issue_token(&f.state, f.user)?;
+    let put = |path: String, body: Value, session: &str| {
+        let request = Request::put(path)
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {session}"))
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let app = app.clone();
+        async move {
+            let res = app.oneshot(request).await.unwrap();
+            let status = res.status().as_u16();
+            let data = to_bytes(res.into_body(), 1024 * 1024).await.unwrap();
+            (
+                status,
+                serde_json::from_slice::<Value>(&data).unwrap_or_default(),
+            )
+        }
+    };
+    let soc = Uuid::now_v7();
+    let path = format!("/api/v1/workspaces/{}/soc/kbs/{soc}", f.ws);
+    let body = json!({"name":"Synthetic workspace"});
+    assert_eq!(put(path.clone(), body.clone(), &other).await.0, 403);
+    let (a, b) = tokio::join!(
+        put(path.clone(), body.clone(), &jwt),
+        put(path.clone(), body.clone(), &jwt)
+    );
+    assert_eq!(a.0, 200);
+    assert_eq!(a, b);
+    let kb = a.1["kb_id"].as_str().unwrap();
+    let second = put(
+        format!("/api/v1/workspaces/{}/soc/kbs/{}", f.ws, Uuid::now_v7()),
+        body.clone(),
+        &jwt,
+    )
+    .await;
+    assert_eq!(second.0, 200);
+    assert_ne!(second.1["kb_id"], kb);
+    let endpoint = format!("/api/v1/kbs/{kb}/soc/workspaces/{soc}/sources");
+    let first = format!("{endpoint}/{}", Uuid::now_v7());
+    let active = json!({"active":true});
+    let source = put(first.clone(), active.clone(), &jwt).await;
+    assert_eq!(source.0, 200);
+    let replay = put(first.clone(), active.clone(), &jwt).await;
+    assert!(replay == source);
+    let peer = put(
+        format!("{endpoint}/{}", Uuid::now_v7()),
+        active.clone(),
+        &jwt,
+    )
+    .await;
+    assert_eq!(peer.0, 200);
+    assert_ne!(peer.1["source_id"], source.1["source_id"]);
+    assert_eq!(
+        put(
+            first.replace(&soc.to_string(), &Uuid::now_v7().to_string()),
+            active,
+            &jwt
+        )
+        .await
+        .0,
+        404
+    );
+    let id = source.1["source_id"].as_str().unwrap();
+    let token = source.1["ingest_token"].as_str().unwrap();
+    let preview = format!("/api/v1/sources/{id}/soc/preview");
+    let curated = json!({"profile":"agentic-soc.splunk-curated.v1","record":{"alert_row_id":"synthetic-preview","event_time":"2026-11-01T10:00:00Z","host":"host.example"}});
+    assert_eq!(
+        call(app.clone(), preview.clone(), token, curated.clone())
+            .await?
+            .0,
+        200
+    );
+    assert_eq!(
+        call(
+            app.clone(),
+            format!("/api/v1/sources/{id}/statements"),
+            token,
+            json!({})
+        )
+        .await?
+        .0,
+        403
+    );
+    assert_eq!(put(first, json!({"active":false}), &jwt).await.0, 200);
+    assert_eq!(call(app.clone(), preview, token, curated).await?.0, 404);
+    sqlx::query("UPDATE knowledge_bases SET visibility='restricted' WHERE id=$1")
+        .bind(f.kb)
+        .execute(&pool)
+        .await?;
+    sqlx::query("INSERT INTO kb_members(kb_id,user_id,role) VALUES($1,$2,'admin')")
+        .bind(f.kb)
+        .bind(admin)
+        .execute(&pool)
+        .await?;
+    let adopt = format!("/api/v1/workspaces/{}/soc/kbs/{}", f.ws, Uuid::now_v7());
+    let mut legacy = json!({"name":"existing","existing":{"kb_id":f.kb,"source_id":f.source,"tenant_id":"wrong","source_system":"splunk","source_instance":"splunk-e2e"}});
+    assert_eq!(put(adopt.clone(), legacy.clone(), &jwt).await.0, 409);
+    legacy["existing"]["tenant_id"] = json!("tenant-blue");
+    let adopted = put(adopt, legacy, &jwt).await;
+    assert_eq!(adopted.0, 200);
+    assert_eq!(adopted.1["kb_id"], json!(f.kb));
     Ok(())
 }

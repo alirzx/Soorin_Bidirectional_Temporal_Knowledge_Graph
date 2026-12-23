@@ -216,7 +216,7 @@ pub async fn resolve(
     super::documents_routes::require_reader_kb(&state, &reader, kb).await?;
     let key = query.authority_key()?;
     let binding: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM soorin_kb_tenants WHERE kb_id=$1 AND tenant_id=$2
+        "SELECT EXISTS(SELECT 1 FROM soorin_effective_source_authorities WHERE kb_id=$1 AND tenant_id=$2
          AND source_system=$3 AND source_instance=$4)",
     )
     .bind(kb)
