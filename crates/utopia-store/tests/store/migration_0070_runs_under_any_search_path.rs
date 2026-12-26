@@ -324,6 +324,9 @@ const LEDGER_TABLES: &[&str] = &[
     "phrase_readings",
     "relation_types",
     "rules",
+    // 10014 makes this the unique KB owner. Its only outbound FK is the
+    // container edge. Source membership is checked separately below.
+    "soorin_workspace_kbs",
     "time_mentions",
     "type_bindings",
     // 行自己没有 kb_id、kb 权威由父行作证的连接行
@@ -966,6 +969,23 @@ async fn classify_reference_edges(pool: &PgPool) -> anyhow::Result<Coverage> {
 #[tokio::test]
 async fn every_reference_edge_on_the_ledger_is_classified() -> anyhow::Result<()> {
     with_full_chain("cover", |pool| async move {
+        // Source authority is operational, outside the export ledger. Require
+        // the KB owner FK and the composite FK that prevents source substitution.
+        let protected: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM pg_constraint
+               WHERE conrelid='public.soorin_source_authorities'::regclass
+                 AND confrelid='public.soorin_workspace_kbs'::regclass
+                 AND contype='f' AND convalidated
+                 AND pg_get_constraintdef(oid) LIKE 'FOREIGN KEY (kb_id) REFERENCES %soorin_workspace_kbs(kb_id)%')
+             AND EXISTS (SELECT FROM pg_constraint
+               WHERE conrelid='public.soorin_source_authorities'::regclass
+                 AND confrelid='public.sources'::regclass
+                 AND contype='f' AND convalidated
+                 AND pg_get_constraintdef(oid) LIKE 'FOREIGN KEY (kb_id, source_id) REFERENCES %sources(kb_id, id)%')",
+        )
+        .fetch_one(&pool)
+        .await?;
+        anyhow::ensure!(protected, "managed source authority lost KB scoping");
         classify_reference_edges(&pool).await?.assert_complete()
     })
     .await
