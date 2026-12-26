@@ -183,42 +183,6 @@ impl Source {
     }
 }
 
-#[cfg(test)]
-mod source_extracts_tests {
-    use super::Source;
-
-    fn with(config: serde_json::Value) -> Source {
-        Source {
-            id: uuid::Uuid::nil(),
-            kb_id: uuid::Uuid::nil(),
-            kind: "folder".into(),
-            name: "x".into(),
-            config,
-            icon: None,
-            sync_interval_minutes: None,
-            sync_cron: None,
-            last_sync_at: None,
-            last_sync_status: "never".into(),
-            last_sync_error: None,
-            last_sync_added: 0,
-            ingest_token: None,
-            created_at: chrono::Utc::now(),
-        }
-    }
-
-    #[test]
-    fn only_an_explicit_false_turns_extraction_off() {
-        // 老来源的 config 是 `{}`，watch_folder 的是 `{"path": …}`：都照旧抽取
-        assert!(with(serde_json::json!({})).extracts());
-        assert!(with(serde_json::json!({ "path": "/x" })).extracts());
-        assert!(with(serde_json::json!({ "extract": true })).extracts());
-        // 不是布尔的按没写处理，而不是按 false
-        assert!(with(serde_json::json!({ "extract": "no" })).extracts());
-        assert!(with(serde_json::json!({ "extract": 0 })).extracts());
-        assert!(!with(serde_json::json!({ "extract": false })).extracts());
-    }
-}
-
 /// 来源配置里**用来鉴权**的那几个键。凭据只进不出：列表与创建 / 更新的响应都剔掉，
 /// 更新时客户端没传或传空串就保留库里的原值，审计里也不落。
 ///
@@ -1703,4 +1667,40 @@ pub struct TokenView {
     /// **撤销打戳不删行**：撤过这件事本身要留痕
     pub revoked_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
+}
+
+#[cfg(test)]
+mod source_extracts_tests {
+    use super::Source;
+
+    fn with(config: serde_json::Value) -> Source {
+        Source {
+            id: uuid::Uuid::nil(),
+            kb_id: uuid::Uuid::nil(),
+            kind: "folder".into(),
+            name: "x".into(),
+            config,
+            icon: None,
+            sync_interval_minutes: None,
+            sync_cron: None,
+            last_sync_at: None,
+            last_sync_status: "never".into(),
+            last_sync_error: None,
+            last_sync_added: 0,
+            ingest_token: None,
+            created_at: chrono::Utc::now(),
+        }
+    }
+
+    #[test]
+    fn only_an_explicit_false_turns_extraction_off() {
+        // 老来源的 config 是 `{}`，watch_folder 的是 `{"path": …}`：都照旧抽取
+        assert!(with(serde_json::json!({})).extracts());
+        assert!(with(serde_json::json!({ "path": "/x" })).extracts());
+        assert!(with(serde_json::json!({ "extract": true })).extracts());
+        // 不是布尔的按没写处理，而不是按 false
+        assert!(with(serde_json::json!({ "extract": "no" })).extracts());
+        assert!(with(serde_json::json!({ "extract": 0 })).extracts());
+        assert!(!with(serde_json::json!({ "extract": false })).extracts());
+    }
 }

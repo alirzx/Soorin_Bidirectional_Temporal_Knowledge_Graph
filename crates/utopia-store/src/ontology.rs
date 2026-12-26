@@ -1967,59 +1967,6 @@ pub async fn link_property_axioms_bulk(
     Ok((inv, sub))
 }
 
-#[cfg(test)]
-mod name_shape_tests {
-    use super::lower_camel;
-
-    #[test]
-    fn separators_become_camel_humps() {
-        assert_eq!(lower_camel("access to"), "accessTo");
-        assert_eq!(lower_camel("collaborated with"), "collaboratedWith");
-        assert_eq!(lower_camel("works_for"), "worksFor");
-        assert_eq!(lower_camel("date-applicability"), "dateApplicability");
-        // 连着几个分隔符只算一次
-        assert_eq!(lower_camel("called   for"), "calledFor");
-        assert_eq!(lower_camel("  start date  "), "startDate");
-    }
-
-    #[test]
-    fn only_the_first_letter_is_lowered() {
-        assert_eq!(
-            lower_camel("ApplicableCertificate"),
-            "applicableCertificate"
-        );
-        assert_eq!(lower_camel("EffectiveEndDateTime"), "effectiveEndDateTime");
-    }
-
-    /// **这条是这个函数存在的理由之一**：从 `key` 反推做不到，
-    /// `product_id` 拼回去只会得到 `productId`
-    #[test]
-    fn acronyms_are_left_alone() {
-        assert_eq!(lower_camel("productID"), "productID");
-        assert_eq!(lower_camel("hasLEI"), "hasLEI");
-        assert_eq!(lower_camel("accessibilityAPI"), "accessibilityAPI");
-        assert_eq!(
-            lower_camel("checkoutPageURLTemplate"),
-            "checkoutPageURLTemplate"
-        );
-    }
-
-    #[test]
-    fn already_right_is_untouched() {
-        for s in ["owns", "acceptedAnswer", "worksFor", "3DModel"] {
-            assert_eq!(lower_camel(s), s, "{s} 不该被动");
-        }
-    }
-
-    #[test]
-    fn idempotent() {
-        for s in ["access to", "ApplicableCertificate", "productID", "owns"] {
-            let once = lower_camel(s);
-            assert_eq!(lower_camel(&once), once, "{s} 归一两次结果要一样");
-        }
-    }
-}
-
 /// 两个数里的第二个（0061 决定 5）：代理的提案里，人表过态的有几条，其中拒掉的、改过再采纳的各几条
 #[derive(Debug, Clone, serde::Serialize, sqlx::FromRow)]
 pub struct AgentProposalReport {
@@ -2080,4 +2027,57 @@ pub async fn mark_proposal_edited(
     .execute(pool)
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod name_shape_tests {
+    use super::lower_camel;
+
+    #[test]
+    fn separators_become_camel_humps() {
+        assert_eq!(lower_camel("access to"), "accessTo");
+        assert_eq!(lower_camel("collaborated with"), "collaboratedWith");
+        assert_eq!(lower_camel("works_for"), "worksFor");
+        assert_eq!(lower_camel("date-applicability"), "dateApplicability");
+        // 连着几个分隔符只算一次
+        assert_eq!(lower_camel("called   for"), "calledFor");
+        assert_eq!(lower_camel("  start date  "), "startDate");
+    }
+
+    #[test]
+    fn only_the_first_letter_is_lowered() {
+        assert_eq!(
+            lower_camel("ApplicableCertificate"),
+            "applicableCertificate"
+        );
+        assert_eq!(lower_camel("EffectiveEndDateTime"), "effectiveEndDateTime");
+    }
+
+    /// **这条是这个函数存在的理由之一**：从 `key` 反推做不到，
+    /// `product_id` 拼回去只会得到 `productId`
+    #[test]
+    fn acronyms_are_left_alone() {
+        assert_eq!(lower_camel("productID"), "productID");
+        assert_eq!(lower_camel("hasLEI"), "hasLEI");
+        assert_eq!(lower_camel("accessibilityAPI"), "accessibilityAPI");
+        assert_eq!(
+            lower_camel("checkoutPageURLTemplate"),
+            "checkoutPageURLTemplate"
+        );
+    }
+
+    #[test]
+    fn already_right_is_untouched() {
+        for s in ["owns", "acceptedAnswer", "worksFor", "3DModel"] {
+            assert_eq!(lower_camel(s), s, "{s} 不该被动");
+        }
+    }
+
+    #[test]
+    fn idempotent() {
+        for s in ["access to", "ApplicableCertificate", "productID", "owns"] {
+            let once = lower_camel(s);
+            assert_eq!(lower_camel(&once), once, "{s} 归一两次结果要一样");
+        }
+    }
 }
