@@ -27,10 +27,10 @@ pub(super) async fn require_graph_reader(
     kb_id: Uuid,
 ) -> ApiResult<utopia_core::models::KnowledgeBase> {
     if let Some(pat) = &reader.pat {
-        super::documents_routes::require_reader_kb(state, reader, kb_id).await?;
         if pat.scope != "read" || !pat.kb_ids.as_ref().is_some_and(|ids| ids.contains(&kb_id)) {
             return Err(AppError::NotFound.into());
         }
+        super::documents_routes::require_reader_kb(state, reader, kb_id).await?;
     }
     Ok(require_kb(state, &reader.user, kb_id, Role::Viewer).await?)
 }
