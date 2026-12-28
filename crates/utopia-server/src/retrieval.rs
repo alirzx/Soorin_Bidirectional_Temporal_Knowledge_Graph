@@ -148,6 +148,9 @@ pub async fn hybrid_detailed(
     let candidate_limit = lists.iter().map(Vec::len).sum();
     let fused = utopia_search::rrf_fuse(&lists, candidate_limit);
     let ids: Vec<Uuid> = fused.iter().filter_map(|s| s.parse().ok()).collect();
+    // Already authorized exact hits retain their prefix without another chunk fetch.
+    let mut ids = ids;
+    ids.retain(|id| !exact.iter().any(|e| e.id == *id));
     let mut chunks =
         utopia_store::documents::chunks_by_ids(&state.pool, kb_id, &ids, as_of).await?;
     // Only the graph-backed prefix is exact. Keep fallback hits out of
@@ -155,7 +158,6 @@ pub async fn hybrid_detailed(
     let prefix = exact.len();
     let mut unique = ids;
     if prefix > 0 {
-        chunks.retain(|c| !exact.iter().any(|e| e.id == c.id));
         unique.extend(exact.iter().map(|e| e.id));
         unique.sort_unstable();
         unique.dedup();
@@ -167,11 +169,18 @@ pub async fn hybrid_detailed(
         duration_ms = fusion_started.elapsed().as_millis(),
         "search.fusion_completed"
     );
+    let rerank_started = std::time::Instant::now();
     let reranker = if top_k == 0 {
         crate::reranker::apply(&state.pool, workspace_id, query, &mut []).await?
     } else {
         crate::reranker::apply(&state.pool, workspace_id, query, &mut chunks).await?
     };
+    tracing::info!(
+        duration_ms = rerank_started.elapsed().as_millis(),
+        historical = as_of.is_some(),
+        candidates = authorized,
+        "search.rerank_completed"
+    );
     let order = if prefix > 0 {
         exact.append(&mut chunks);
         chunks = exact;
