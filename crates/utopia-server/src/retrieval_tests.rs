@@ -457,6 +457,14 @@ async fn bounded_inference_preserves_current_and_historical_lexical_hits() -> an
                 start.elapsed().as_millis()
             );
             assert_eq!(result.metadata["dense_executed"], false);
+            assert_eq!(
+                result.metadata["dense_fallback_reason"],
+                if bounded {
+                    "embedding_timeout"
+                } else {
+                    "embedding_failed"
+                }
+            );
             assert_eq!(result.chunks.len(), 1);
             assert_eq!(result.chunks[0].id, f.a);
             assert_eq!(result.chunks[0].document_id, f.doc);

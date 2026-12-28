@@ -140,7 +140,7 @@ pub async fn hybrid_detailed(
     let dense = async {
         let started = std::time::Instant::now();
         let result = vector_channel(state, kb_id, workspace_id, query, as_of, embeddings).await;
-        if let Ok(ids) = &result {
+        if let Ok((ids, _)) = &result {
             tracing::debug!(
                 executed = ids.is_some(),
                 candidate_count = ids.as_ref().map_or(0, Vec::len),
@@ -155,7 +155,7 @@ pub async fn hybrid_detailed(
     let (lexical, vector) = tokio::join!(lexical, dense);
     let fusion_started = std::time::Instant::now();
     let lexical = lexical?;
-    let vector = vector?;
+    let (vector, dense_fallback) = vector?;
     let dense_executed = vector.is_some();
     let lists = channel_lists(lexical, vector);
 
@@ -221,7 +221,7 @@ pub async fn hybrid_detailed(
     };
     Ok(Retrieval {
         metadata: serde_json::json!({
-            "schema_version":"soorin.retrieval-metadata.v1","dense_executed":dense_executed,
+            "schema_version":"soorin.retrieval-metadata.v1","dense_executed":dense_executed,"dense_fallback_reason":dense_fallback,
             "lexical_method":lexical_method,"lexical":lexical_method,"reranker_status":reranker.status,
             "candidate_count":candidate_limit+prefix,"retrieved_candidate_count":candidate_limit+prefix,
             "unique_candidate_count":unique.len(),"authorized_candidate_count":authorized+prefix,
@@ -246,9 +246,9 @@ async fn vector_channel(
     query: &str,
     as_of: Option<chrono::DateTime<chrono::Utc>>,
     cache: Option<&mut llm_util::EmbedCache>,
-) -> AppResult<Option<Vec<String>>> {
+) -> AppResult<(Option<Vec<String>>, Option<&'static str>)> {
     let Some(settings) = utopia_store::settings::get(&state.pool, workspace_id).await? else {
-        return Ok(None);
+        return Ok((None, None));
     };
     let model_id = utopia_store::soorin_embeddings::identity(&settings);
     let vector = match cache
@@ -259,7 +259,7 @@ async fn vector_channel(
         Some(v) => v,
         None => {
             let Some(client) = llm_util::embed_client(&settings) else {
-                return Ok(None);
+                return Ok((None, None));
             };
             let started = std::time::Instant::now();
             let mut embeddings = match tokio::time::timeout(
@@ -275,7 +275,14 @@ async fn vector_channel(
                         timed_out = failure.is_err(),
                         "search.embedding_unavailable"
                     );
-                    return Ok(None);
+                    return Ok((
+                        None,
+                        Some(if failure.is_err() {
+                            "embedding_timeout"
+                        } else {
+                            "embedding_failed"
+                        }),
+                    ));
                 }
             };
             tracing::info!(
@@ -283,11 +290,11 @@ async fn vector_channel(
                 "search.embedding_completed"
             );
             if embeddings.is_empty() {
-                return Ok(None);
+                return Ok((None, Some("invalid_embedding")));
             }
             let v = embeddings.remove(0);
             if !llm_util::EmbedCache::valid(&settings, &v) {
-                return Ok(None);
+                return Ok((None, Some("invalid_embedding")));
             }
             if let Some(cache) = cache {
                 cache.insert(&settings, query, v.clone());
@@ -309,7 +316,10 @@ async fn vector_channel(
         duration_ms = started.elapsed().as_millis(),
         "search.vector_completed"
     );
-    Ok(Some(ids.into_iter().map(|id| id.to_string()).collect()))
+    Ok((
+        Some(ids.into_iter().map(|id| id.to_string()).collect()),
+        None,
+    ))
 }
 
 /// 送进 RRF 的列表：BM25 恒在第一位，向量有就在第二位。顺序钉死、不看谁先回来——
