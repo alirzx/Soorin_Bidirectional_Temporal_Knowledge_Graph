@@ -19,6 +19,22 @@ use uuid::Uuid;
 
 pub const QUERY_EMBED_SECONDS: u64 = 30;
 
+// Only the HTTP search handler binds this per-request ceiling. Other callers
+// retain deployment limits. Optional inference must leave room for hydration.
+tokio::task_local! {
+    pub static SEARCH_DEADLINE: tokio::time::Instant;
+}
+
+pub fn inference_window(seconds: u64, divisor: u32) -> std::time::Duration {
+    let cap = std::time::Duration::from_secs(seconds);
+    SEARCH_DEADLINE
+        .try_with(|end| {
+            let remaining = end.saturating_duration_since(tokio::time::Instant::now());
+            cap.min(remaining / divisor)
+        })
+        .unwrap_or(cap)
+}
+
 const RECALL_PER_CHANNEL: usize = 24;
 
 pub struct Retrieval {
@@ -151,8 +167,13 @@ pub async fn hybrid_detailed(
     // Already authorized exact hits retain their prefix without another chunk fetch.
     let mut ids = ids;
     ids.retain(|id| !exact.iter().any(|e| e.id == *id));
+    let hydration = std::time::Instant::now();
     let mut chunks =
         utopia_store::documents::chunks_by_ids(&state.pool, kb_id, &ids, as_of).await?;
+    tracing::info!(
+        duration_ms = hydration.elapsed().as_millis(),
+        "search.hydration_completed"
+    );
     // Only the graph-backed prefix is exact. Keep fallback hits out of
     // that classification and never let the reranker displace the prefix.
     let prefix = exact.len();
@@ -240,18 +261,27 @@ async fn vector_channel(
             let Some(client) = llm_util::embed_client(&settings) else {
                 return Ok(None);
             };
+            let started = std::time::Instant::now();
             let mut embeddings = match tokio::time::timeout(
-                std::time::Duration::from_secs(QUERY_EMBED_SECONDS),
+                inference_window(QUERY_EMBED_SECONDS, 2),
                 client.embed(&[query.to_string()]),
             )
             .await
             {
                 Ok(Ok(v)) => v,
-                _ => {
-                    tracing::warn!("查询 embedding 失败，降级为纯 BM25");
+                failure => {
+                    tracing::warn!(
+                        duration_ms = started.elapsed().as_millis(),
+                        timed_out = failure.is_err(),
+                        "search.embedding_unavailable"
+                    );
                     return Ok(None);
                 }
             };
+            tracing::info!(
+                duration_ms = started.elapsed().as_millis(),
+                "search.embedding_completed"
+            );
             if embeddings.is_empty() {
                 return Ok(None);
             }
@@ -265,6 +295,7 @@ async fn vector_channel(
             v
         }
     };
+    let started = std::time::Instant::now();
     let ids = utopia_store::documents::vector_search_model(
         &state.pool,
         kb_id,
@@ -274,6 +305,10 @@ async fn vector_channel(
         Some(&model_id),
     )
     .await?;
+    tracing::info!(
+        duration_ms = started.elapsed().as_millis(),
+        "search.vector_completed"
+    );
     Ok(Some(ids.into_iter().map(|id| id.to_string()).collect()))
 }
 

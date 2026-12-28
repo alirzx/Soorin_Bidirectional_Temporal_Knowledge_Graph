@@ -324,7 +324,7 @@ async fn apply_config(
             .collect();
         let query: String = query.trim().chars().take(4000).collect();
         tokio::time::timeout(
-            Duration::from_secs(deadline_seconds()),
+            crate::retrieval::inference_window(deadline_seconds(), 1),
             rank(&http, cfg, &query, &texts, batch_size, &mut stats),
         )
         .await

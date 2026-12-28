@@ -15,6 +15,7 @@ use crate::state::AppState;
 #[derive(Deserialize)]
 pub struct SearchReq {
     pub q: String,
+    pub budget_ms: Option<u64>,
     #[serde(default)]
     pub top_k: Option<usize>,
     /// 记录轴（0019）：按**那一刻库里有的东西**检索。YYYY-MM-DD 或 RFC3339。
@@ -55,14 +56,32 @@ pub async fn search(
         );
         let top_k = req.top_k.unwrap_or(10).min(50);
         let as_of = super::graph_routes::parse_instant("as_of", req.as_of.as_deref())?;
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(
-                crate::reranker::deadline_seconds() + retrieval::QUERY_EMBED_SECONDS + 15,
-            ),
-            retrieval::hybrid_detailed(&state, kb_id, kb.workspace_id, q, top_k, as_of, None),
-        )
-        .await
-        .map_err(|_| anyhow::anyhow!("search_deadline"))??;
+        let ceiling = std::time::Duration::from_secs(
+            crate::reranker::deadline_seconds() + retrieval::QUERY_EMBED_SECONDS + 15,
+        );
+        let search =
+            retrieval::hybrid_detailed(&state, kb_id, kb.workspace_id, q, top_k, as_of, None);
+        let result = if let Some(ms) = req.budget_ms {
+            let remaining = std::time::Duration::from_millis(ms)
+                .min(ceiling)
+                .saturating_sub(started.elapsed());
+            let deadline = tokio::time::Instant::now() + remaining;
+            retrieval::SEARCH_DEADLINE
+                .scope(
+                    deadline - remaining / 10,
+                    tokio::time::timeout_at(deadline, search),
+                )
+                .await
+        } else {
+            tokio::time::timeout(ceiling, search).await
+        }
+        .map_err(|_| {
+            tracing::warn!(
+                duration_ms = started.elapsed().as_millis(),
+                "search.deadline"
+            );
+            anyhow::anyhow!("search_deadline")
+        })??;
         tracing::info!(
             duration_ms = started.elapsed().as_millis(),
             returned = result.chunks.len(),

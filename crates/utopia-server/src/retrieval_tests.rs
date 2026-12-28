@@ -419,3 +419,48 @@ async fn ip_observations_are_candidates_with_partial_hybrid_coverage() -> anyhow
     );
     f.cleanup().await
 }
+
+#[tokio::test]
+async fn bounded_inference_preserves_current_and_historical_lexical_hits() -> anyhow::Result<()> {
+    use std::time::Duration;
+    let Some(f) = fixture().await? else {
+        return Ok(());
+    };
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/embeddings"))
+        .respond_with(ResponseTemplate::new(503).set_delay(Duration::from_millis(900)))
+        .expect(4)
+        .mount(&server)
+        .await;
+    f.point_embeddings_at(&server).await?;
+    for when in [
+        None,
+        Some(chrono::Utc::now() + chrono::Duration::seconds(1)),
+    ] {
+        for bounded in [false, true] {
+            let start = tokio::time::Instant::now();
+            let query =
+                super::hybrid_detailed(&f.state, f.kb, f.ws, "apple harvest", 8, when, None);
+            let result = if bounded {
+                let deadline = start + Duration::from_millis(600);
+                super::SEARCH_DEADLINE
+                    .scope(deadline, tokio::time::timeout_at(deadline, query))
+                    .await??
+            } else {
+                query.await?
+            };
+            eprintln!(
+                "historical={} bounded={} elapsed_ms={}",
+                when.is_some(),
+                bounded,
+                start.elapsed().as_millis()
+            );
+            assert_eq!(result.metadata["dense_executed"], false);
+            assert_eq!(result.chunks.len(), 1);
+            assert_eq!(result.chunks[0].id, f.a);
+            assert_eq!(result.chunks[0].document_id, f.doc);
+        }
+    }
+    f.cleanup().await
+}
