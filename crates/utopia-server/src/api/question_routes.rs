@@ -257,6 +257,7 @@ pub async fn adopt(
     Json(req): Json<AdoptReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
     utopia_store::access::require_kb(&state.pool, &user, kb_id, Role::Editor).await?;
+    super::soc_provision::unmanaged(&state, kb_id).await?;
     let id =
         ontology_agent::adopt(&state, kb_id, &req.section, &req.key, req.edits, user.id).await?;
     Ok(Json(json!({ "id": id })))

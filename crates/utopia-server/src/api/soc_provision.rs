@@ -1,5 +1,9 @@
 //! Transactional, identity-based provisioning by the explicitly configured SOC principal.
-use crate::{auth::AuthUser, error::ApiResult, state::AppState};
+use crate::{
+    auth::AuthUser,
+    error::{ApiErr, ApiResult},
+    state::AppState,
+};
 use axum::{
     extract::{Path, State},
     Json,
@@ -154,13 +158,15 @@ pub async fn workspace(
                 message: "KB visibility or kind requires review".into(),
             }.into());
         }
-        if !ontology_ready(&mut tx, kb, req.existing.is_some()).await? {
-            return Err(
-                AppError::CodedConflict {
-                    code: "kb_ontology_conflict",
-                    message: "KB ontology requires review".into(),
-                }.into(),
-            );
+        let legacy = req.existing.is_some();
+        if legacy && !historical_ontology_base_ready(&mut tx, kb).await? {
+            return Err(ontology_conflict());
+        }
+        if legacy {
+            ensure_destination_extension(&mut tx, kb).await?;
+        }
+        if !ontology_ready(&mut tx, kb, legacy).await? {
+            return Err(ontology_conflict());
         }
         sqlx::query("UPDATE knowledge_bases SET name=$2,updated_at=now() WHERE id=$1 AND name<>$2")
             .bind(kb)
@@ -195,42 +201,169 @@ async fn install_ontology(
             .bind(row["label"].as_str())
             .execute(&mut **tx)
             .await?;
-        types.insert(key, id);
+        types.insert(key.to_string(), id);
     }
     for row in ontology["relation_types"]
         .as_array()
         .expect("reviewed relations")
     {
-        let id = Uuid::now_v7();
-        sqlx::query(
-            "INSERT INTO relation_types(id,kb_id,key,label,temporal) VALUES($1,$2,$3,$4,$5)",
-        )
-        .bind(id)
-        .bind(kb)
-        .bind(row["key"].as_str())
-        .bind(row["label"].as_str())
-        .bind(row["temporal"].as_str())
-        .execute(&mut **tx)
-        .await?;
-        for (field, sql) in [
-            (
-                "domains",
-                "INSERT INTO relation_type_domains(relation_type_id,entity_type_id) VALUES($1,$2)",
-            ),
-            (
-                "ranges",
-                "INSERT INTO relation_type_ranges(relation_type_id,entity_type_id) VALUES($1,$2)",
-            ),
-        ] {
-            for key in row[field].as_array().expect("reviewed signatures") {
-                sqlx::query(sql)
-                    .bind(id)
-                    .bind(types[key.as_str().expect("reviewed type")])
-                    .execute(&mut **tx)
-                    .await?;
-            }
+        if insert_relation_type(tx, kb, row, &types, false)
+            .await?
+            .is_none()
+        {
+            return Err(ontology_conflict());
         }
     }
+    Ok(())
+}
+
+async fn insert_relation_type(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    kb: Uuid,
+    row: &Value,
+    types: &std::collections::HashMap<String, Uuid>,
+    ignore_existing: bool,
+) -> ApiResult<Option<Uuid>> {
+    let id = Uuid::now_v7();
+    let key = row["key"].as_str().expect("reviewed key");
+    let sql = if ignore_existing {
+        "INSERT INTO relation_types(id,kb_id,key,label,temporal) VALUES($1,$2,$3,$4,$5)
+         ON CONFLICT (kb_id,key) DO NOTHING RETURNING id"
+    } else {
+        "INSERT INTO relation_types(id,kb_id,key,label,temporal) VALUES($1,$2,$3,$4,$5)
+         RETURNING id"
+    };
+    let inserted: Option<Uuid> = sqlx::query_scalar(sql)
+        .bind(id)
+        .bind(kb)
+        .bind(key)
+        .bind(row["label"].as_str().expect("reviewed label"))
+        .bind(row["temporal"].as_str().expect("reviewed temporal"))
+        .fetch_optional(&mut **tx)
+        .await?;
+    let Some(id) = inserted else {
+        return Ok(None);
+    };
+    for (field, sql) in [
+        (
+            "domains",
+            "INSERT INTO relation_type_domains(relation_type_id,entity_type_id) VALUES($1,$2)",
+        ),
+        (
+            "ranges",
+            "INSERT INTO relation_type_ranges(relation_type_id,entity_type_id) VALUES($1,$2)",
+        ),
+    ] {
+        for key in row[field].as_array().expect("reviewed signatures") {
+            sqlx::query(sql)
+                .bind(id)
+                .bind(
+                    types
+                        .get(key.as_str().expect("reviewed type"))
+                        .expect("reviewed entity type"),
+                )
+                .execute(&mut **tx)
+                .await?;
+        }
+    }
+    Ok(Some(id))
+}
+
+fn ontology_conflict() -> ApiErr {
+    AppError::CodedConflict {
+        code: "kb_ontology_conflict",
+        message: "KB ontology requires review".into(),
+    }
+    .into()
+}
+
+fn reviewed_vocabulary(legacy: bool, include_destination: bool) -> Value {
+    let mut vocabulary = crate::soc_alignment::vocabulary().clone();
+    let relations = vocabulary["relation_types"]
+        .as_array_mut()
+        .expect("reviewed relations");
+    if !include_destination {
+        relations.retain(|relation| relation["key"] != "destination_address");
+    }
+    if legacy {
+        for relation in relations {
+            if relation["key"] == "destination_address" {
+                continue;
+            }
+            let label = relation["label"].as_str().expect("reviewed label");
+            relation["legacy_label"] = json!(utopia_store::ontology::lower_camel(label));
+        }
+    }
+    vocabulary
+}
+
+async fn ontology_matches(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    kb: Uuid,
+    vocabulary: &Value,
+) -> ApiResult<bool> {
+    let ready: bool = sqlx::query_scalar(
+        r#"
+      SELECT NOT EXISTS (
+        SELECT FROM jsonb_array_elements($2::jsonb->'entity_types') e
+        WHERE NOT EXISTS (SELECT FROM entity_types t WHERE t.kb_id=$1
+            AND t.key=e->>'key' AND t.label=e->>'label')
+      ) AND NOT EXISTS (
+        SELECT FROM jsonb_array_elements($2::jsonb->'relation_types') r
+        WHERE NOT EXISTS (SELECT FROM relation_types t WHERE t.kb_id=$1
+          AND t.key=r->>'key' AND (t.label=r->>'label' OR t.label=r->>'legacy_label')
+          AND t.temporal=r->>'temporal'
+          AND (SELECT array_agg(e.key::text ORDER BY e.key) FROM relation_type_domains d
+               JOIN entity_types e ON e.id=d.entity_type_id AND e.kb_id=$1 WHERE d.relation_type_id=t.id)
+              IS NOT DISTINCT FROM (SELECT array_agg(k ORDER BY k) FROM jsonb_array_elements_text(r->'domains') k)
+          AND (SELECT array_agg(e.key::text ORDER BY e.key) FROM relation_type_ranges d
+               JOIN entity_types e ON e.id=d.entity_type_id AND e.kb_id=$1 WHERE d.relation_type_id=t.id)
+              IS NOT DISTINCT FROM (SELECT array_agg(k ORDER BY k) FROM jsonb_array_elements_text(r->'ranges') k))
+      )"#,
+    )
+    .bind(kb)
+    .bind(vocabulary)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(ready)
+}
+
+async fn historical_ontology_base_ready(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    kb: Uuid,
+) -> ApiResult<bool> {
+    ontology_matches(tx, kb, &reviewed_vocabulary(true, false)).await
+}
+
+/// Add only the reviewed destination signature to an exact legacy workspace.
+async fn ensure_destination_extension(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    kb: Uuid,
+) -> ApiResult<()> {
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM relation_types WHERE kb_id=$1 AND key='destination_address')",
+    )
+    .bind(kb)
+    .fetch_one(&mut **tx)
+    .await?;
+    if exists {
+        return Ok(());
+    }
+    let vocabulary = crate::soc_alignment::vocabulary();
+    let row = vocabulary["relation_types"]
+        .as_array()
+        .expect("reviewed relations")
+        .iter()
+        .find(|relation| relation["key"] == "destination_address")
+        .expect("reviewed destination");
+    let types: std::collections::HashMap<String, Uuid> =
+        sqlx::query_as("SELECT key,id FROM entity_types WHERE kb_id=$1")
+            .bind(kb)
+            .fetch_all(&mut **tx)
+            .await?
+            .into_iter()
+            .collect();
+    let _ = insert_relation_type(tx, kb, row, &types, true).await?;
     Ok(())
 }
 
@@ -317,35 +450,7 @@ async fn ontology_ready(
     kb: Uuid,
     legacy: bool,
 ) -> ApiResult<bool> {
-    let mut vocabulary = crate::soc_alignment::vocabulary().clone();
-    if legacy {
-        for relation in vocabulary["relation_types"].as_array_mut().expect("reviewed relations") {
-            // The directional extension was introduced after the legacy importer.
-            if relation["key"] == "destination_address" {
-                continue;
-            }
-            let label = relation["label"].as_str().expect("reviewed label");
-            relation["legacy_label"] = json!(utopia_store::ontology::lower_camel(label));
-        }
-    }
-    let ready:bool=sqlx::query_scalar(r#"
-      SELECT NOT EXISTS (
-        SELECT FROM jsonb_array_elements($2::jsonb->'entity_types') e
-        WHERE NOT EXISTS (SELECT FROM entity_types t WHERE t.kb_id=$1
-            AND t.key=e->>'key' AND t.label=e->>'label')
-      ) AND NOT EXISTS (
-        SELECT FROM jsonb_array_elements($2::jsonb->'relation_types') r
-        WHERE NOT EXISTS (SELECT FROM relation_types t WHERE t.kb_id=$1
-          AND t.key=r->>'key' AND (t.label=r->>'label' OR t.label=r->>'legacy_label')
-          AND t.temporal=r->>'temporal'
-          AND (SELECT array_agg(e.key::text ORDER BY e.key) FROM relation_type_domains d
-               JOIN entity_types e ON e.id=d.entity_type_id AND e.kb_id=$1 WHERE d.relation_type_id=t.id)
-              IS NOT DISTINCT FROM (SELECT array_agg(k ORDER BY k) FROM jsonb_array_elements_text(r->'domains') k)
-          AND (SELECT array_agg(e.key::text ORDER BY e.key) FROM relation_type_ranges d
-               JOIN entity_types e ON e.id=d.entity_type_id AND e.kb_id=$1 WHERE d.relation_type_id=t.id)
-              IS NOT DISTINCT FROM (SELECT array_agg(k ORDER BY k) FROM jsonb_array_elements_text(r->'ranges') k))
-      )"#).bind(kb).bind(vocabulary).fetch_one(&mut **tx).await?;
-    Ok(ready)
+    ontology_matches(tx, kb, &reviewed_vocabulary(legacy, true)).await
 }
 
 pub(super) async fn unmanaged(state: &AppState, kb: Uuid) -> ApiResult<()> {

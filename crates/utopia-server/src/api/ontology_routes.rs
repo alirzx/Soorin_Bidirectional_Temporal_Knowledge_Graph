@@ -22,6 +22,15 @@ async fn require_kb(
     utopia_store::access::require_kb(&state.pool, user, kb_id, min).await
 }
 
+async fn require_editable(
+    state: &AppState,
+    user: &utopia_core::models::User,
+    kb_id: Uuid,
+) -> ApiResult<()> {
+    require_kb(state, user, kb_id, Role::Editor).await?;
+    super::soc_provision::unmanaged(state, kb_id).await
+}
+
 pub async fn get(
     State(state): State<AppState>,
     reader: super::documents_routes::DocumentReader,
@@ -131,7 +140,7 @@ pub async fn create_entity_type(
     Path(kb_id): Path<Uuid>,
     Json(req): Json<EntityTypeReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    require_kb(&state, &user, kb_id, Role::Editor).await?;
+    require_editable(&state, &user, kb_id).await?;
     let key = req
         .key
         .as_deref()
@@ -180,7 +189,7 @@ pub async fn update_entity_type(
     Path((kb_id, id)): Path<(Uuid, Uuid)>,
     Json(req): Json<EntityTypeReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    require_kb(&state, &user, kb_id, Role::Editor).await?;
+    require_editable(&state, &user, kb_id).await?;
     utopia_store::ontology::update_entity_type(
         &state.pool,
         kb_id,
@@ -221,7 +230,7 @@ pub async fn delete_entity_type(
     AuthUser(user): AuthUser,
     Path((kb_id, id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    require_kb(&state, &user, kb_id, Role::Editor).await?;
+    require_editable(&state, &user, kb_id).await?;
     utopia_store::ontology::delete_entity_type(&state.pool, kb_id, id).await?;
     let _ = utopia_store::audit::record(
         &state.pool,
@@ -322,7 +331,7 @@ pub async fn create_relation_type(
     Path(kb_id): Path<Uuid>,
     Json(req): Json<RelationTypeReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    require_kb(&state, &user, kb_id, Role::Editor).await?;
+    require_editable(&state, &user, kb_id).await?;
     let key = req
         .key
         .as_deref()
@@ -370,7 +379,7 @@ pub async fn update_relation_type(
     Path((kb_id, id)): Path<(Uuid, Uuid)>,
     Json(req): Json<RelationTypeReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    require_kb(&state, &user, kb_id, Role::Editor).await?;
+    require_editable(&state, &user, kb_id).await?;
     utopia_store::ontology::update_relation_type(
         &state.pool,
         kb_id,
@@ -414,7 +423,7 @@ pub async fn delete_relation_type(
     AuthUser(user): AuthUser,
     Path((kb_id, id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    require_kb(&state, &user, kb_id, Role::Editor).await?;
+    require_editable(&state, &user, kb_id).await?;
     utopia_store::ontology::delete_relation_type(&state.pool, kb_id, id).await?;
     let _ = utopia_store::audit::record(
         &state.pool,
@@ -485,7 +494,7 @@ pub async fn reconcile_relation_type(
     AuthUser(user): AuthUser,
     Path((kb_id, id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    require_kb(&state, &user, kb_id, Role::Editor).await?;
+    require_editable(&state, &user, kb_id).await?;
     let report = utopia_store::temporal::reconcile_predicate(&state.pool, kb_id, id).await?;
     let _ = utopia_store::audit::record(
         &state.pool,
@@ -556,7 +565,7 @@ pub async fn decide_proposal(
     Path(kb_id): Path<Uuid>,
     Json(req): Json<DecideProposalReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    require_kb(&state, &user, kb_id, Role::Editor).await?;
+    require_editable(&state, &user, kb_id).await?;
     if !matches!(req.status.as_str(), "adopted" | "rejected") {
         return Err(AppError::invalid("bad_status", "status 只能是 adopted 或 rejected").into());
     }
@@ -599,7 +608,7 @@ pub async fn preview_import(
     Path(kb_id): Path<Uuid>,
     multipart: axum::extract::Multipart,
 ) -> ApiResult<Json<serde_json::Value>> {
-    require_kb(&state, &user, kb_id, Role::Editor).await?;
+    require_editable(&state, &user, kb_id).await?;
     let (filename, bytes) = read_upload(multipart).await?;
     let (plan, _, _) = crate::owl_import::plan(&state, kb_id, &filename, &bytes).await?;
     Ok(Json(json!({ "filename": filename, "plan": plan })))
@@ -611,7 +620,7 @@ pub async fn apply_import(
     Path(kb_id): Path<Uuid>,
     multipart: axum::extract::Multipart,
 ) -> ApiResult<Json<serde_json::Value>> {
-    require_kb(&state, &user, kb_id, Role::Editor).await?;
+    require_editable(&state, &user, kb_id).await?;
     let (filename, bytes) = read_upload(multipart).await?;
     // 导入会改判据（公理链、domain/range、父边）：先把旧本体下会检出的违规
     // 记下来（0062），apply 落库后按新本体对账——在旧判据下检出过的陈行以
@@ -712,7 +721,7 @@ pub async fn type_resolution_preview(
     AuthUser(user): AuthUser,
     Path(kb_id): Path<Uuid>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    require_kb(&state, &user, kb_id, Role::Editor).await?;
+    require_editable(&state, &user, kb_id).await?;
     let items = crate::type_resolution::preview(&state, kb_id).await?;
     Ok(Json(json!({ "items": items })))
 }
@@ -727,7 +736,7 @@ pub async fn type_resolution_apply(
     AuthUser(user): AuthUser,
     Path(kb_id): Path<Uuid>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    require_kb(&state, &user, kb_id, Role::Editor).await?;
+    require_editable(&state, &user, kb_id).await?;
     let outcome = crate::type_resolution::resolve(&state, kb_id).await?;
     let _ = utopia_store::audit::record(
         &state.pool,
@@ -749,7 +758,7 @@ pub async fn type_resolution_undo(
     AuthUser(user): AuthUser,
     Path((kb_id, batch_id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    require_kb(&state, &user, kb_id, Role::Editor).await?;
+    require_editable(&state, &user, kb_id).await?;
     let reverted = utopia_store::resolution::unadopt_types(&state.pool, kb_id, batch_id).await?;
     let _ = utopia_store::audit::record(
         &state.pool,
@@ -785,7 +794,7 @@ pub async fn approve_refinement(
     Path(kb_id): Path<Uuid>,
     Json(req): Json<ApproveRefinementReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    require_kb(&state, &user, kb_id, Role::Editor).await?;
+    require_editable(&state, &user, kb_id).await?;
     utopia_store::resolution::approve_refinement(
         &state.pool,
         kb_id,

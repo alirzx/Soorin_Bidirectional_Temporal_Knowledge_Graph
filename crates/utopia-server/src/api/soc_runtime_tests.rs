@@ -1814,7 +1814,8 @@ async fn workspace_provisioning_authority() -> anyhow::Result<()> {
         .bind(admin)
         .execute(&pool)
         .await?;
-    let adopt = format!("/api/v1/workspaces/{}/soc/kbs/{}", f.ws, Uuid::now_v7());
+    let adopt_workspace = Uuid::now_v7();
+    let adopt = format!("/api/v1/workspaces/{}/soc/kbs/{adopt_workspace}", f.ws);
     let mut legacy = json!({"name":"existing","existing":{"kb_id":f.kb,"source_id":f.source,"tenant_id":"wrong","source_system":"splunk","source_instance":"splunk-e2e"}});
     assert_eq!(put(adopt.clone(), legacy.clone(), &jwt).await.0, 409);
     legacy["existing"]["tenant_id"] = json!("tenant-blue");
@@ -1856,10 +1857,180 @@ async fn workspace_provisioning_authority() -> anyhow::Result<()> {
     sqlx::query("UPDATE relation_types SET temporal='state' WHERE id=$1").bind(relation).execute(&pool).await?;
     assert_eq!(put(adopt.clone(), legacy.clone(), &jwt).await.1["code"], "kb_ontology_conflict");
     sqlx::query("UPDATE relation_types SET temporal='event' WHERE id=$1").bind(relation).execute(&pool).await?;
+
+    // Reproduce the historical importer-created ontology: camelCase labels,
+    // full projected axioms and the built-in known_as attribute, but no
+    // destination_address extension yet.
+    for row in crate::soc_alignment::vocabulary()["relation_types"].as_array().unwrap() {
+        if row["key"] == "destination_address" {
+            continue;
+        }
+        let key = row["key"].as_str().unwrap();
+        let cardinality = row["cardinality"].as_str().unwrap();
+        sqlx::query(
+            "UPDATE relation_types SET description=$3, functional=$4,
+             inverse_functional=$5, is_symmetric=$6 WHERE kb_id=$1 AND key=$2",
+        )
+        .bind(f.kb)
+        .bind(key)
+        .bind(row["description"].as_str().unwrap())
+        .bind(matches!(cardinality, "many_to_one" | "many_to_one_at_time"))
+        .bind(cardinality == "one_to_many")
+        .bind(row["inverse"] == row["key"])
+        .execute(&pool)
+        .await?;
+        if let Some(inverse) = row["inverse"].as_str() {
+            sqlx::query(
+                "UPDATE relation_types SET inverse_of=(
+                   SELECT id FROM relation_types WHERE kb_id=$1 AND key=$3)
+                 WHERE kb_id=$1 AND key=$2",
+            )
+            .bind(f.kb)
+            .bind(key)
+            .bind(inverse)
+            .execute(&pool)
+            .await?;
+        }
+    }
+    let known_as = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO relation_types(id,kb_id,key,label,kind,datatype,temporal,builtin,description)
+         VALUES($1,$2,'known_as','known as','attribute','text','state',true,'A historical name attribute.')",
+    )
+    .bind(known_as)
+    .bind(f.kb)
+    .execute(&pool)
+    .await?;
+    let before_relations: Value = sqlx::query_scalar(
+        "SELECT jsonb_agg(to_jsonb(r) ORDER BY r.id) FROM relation_types r
+         WHERE r.kb_id=$1 AND r.key<>'destination_address'",
+    )
+    .bind(f.kb)
+    .fetch_one(&pool)
+    .await?;
+    let before_entities: Value = sqlx::query_scalar(
+        "SELECT jsonb_agg(to_jsonb(e) ORDER BY e.id) FROM entity_types e WHERE e.kb_id=$1",
+    )
+    .bind(f.kb)
+    .fetch_one(&pool)
+    .await?;
+    sqlx::query("DELETE FROM relation_types WHERE kb_id=$1 AND key='destination_address'")
+        .bind(f.kb)
+        .execute(&pool)
+        .await?;
+    let missing_destination: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM relation_types WHERE kb_id=$1 AND key='destination_address'",
+    )
+    .bind(f.kb)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(missing_destination, 0);
+    sqlx::query("UPDATE relation_types SET temporal='state' WHERE kb_id=$1 AND key='observed_on'")
+        .bind(f.kb)
+        .execute(&pool)
+        .await?;
+    let invalid_base = put(adopt.clone(), legacy.clone(), &jwt).await;
+    assert_eq!(invalid_base.0, 409);
+    assert_eq!(invalid_base.1["code"], "kb_ontology_conflict");
+    let untouched_destination: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM relation_types WHERE kb_id=$1 AND key='destination_address'",
+    )
+    .bind(f.kb)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(untouched_destination, 0);
+    let mapped_after_conflict: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM soorin_workspace_kbs WHERE soc_workspace=$1",
+    )
+    .bind(adopt_workspace)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(mapped_after_conflict, 0);
+    sqlx::query("UPDATE relation_types SET temporal='event' WHERE kb_id=$1 AND key='observed_on'")
+        .bind(f.kb)
+        .execute(&pool)
+        .await?;
+
     let adopted = put(adopt.clone(), legacy.clone(), &jwt).await;
     assert_eq!(adopted.0, 200);
     assert_eq!(adopted.1["kb_id"], json!(f.kb));
+    let destination: (String, String, String) = sqlx::query_as(
+        "SELECT label,temporal,kind FROM relation_types
+         WHERE kb_id=$1 AND key='destination_address'",
+    )
+    .bind(f.kb)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(
+        destination,
+        (
+            "destination address".into(),
+            "event".into(),
+            "relation".into()
+        )
+    );
+    let destination_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM relation_types WHERE kb_id=$1 AND key='destination_address'",
+    )
+    .bind(f.kb)
+    .fetch_one(&pool)
+    .await?;
+    let domains: Vec<String> = sqlx::query_scalar(
+        "SELECT e.key::text FROM relation_type_domains d
+         JOIN entity_types e ON e.id=d.entity_type_id AND e.kb_id=$2
+         WHERE d.relation_type_id=$1 ORDER BY e.key",
+    )
+    .bind(destination_id)
+    .bind(f.kb)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(
+        domains,
+        vec!["security_alert", "security_event", "splunk_notable"]
+    );
+    let ranges: Vec<String> = sqlx::query_scalar(
+        "SELECT e.key::text FROM relation_type_ranges d
+         JOIN entity_types e ON e.id=d.entity_type_id AND e.kb_id=$2
+         WHERE d.relation_type_id=$1 ORDER BY e.key",
+    )
+    .bind(destination_id)
+    .bind(f.kb)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(ranges, vec!["ip_address"]);
+    let after_relations: Value = sqlx::query_scalar(
+        "SELECT jsonb_agg(to_jsonb(r) ORDER BY r.id) FROM relation_types r
+         WHERE r.kb_id=$1 AND r.key<>'destination_address'",
+    )
+    .bind(f.kb)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(before_relations, after_relations);
+    let after_entities: Value = sqlx::query_scalar(
+        "SELECT jsonb_agg(to_jsonb(e) ORDER BY e.id) FROM entity_types e WHERE e.kb_id=$1",
+    )
+    .bind(f.kb)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(before_entities, after_entities);
+    let preserved_name: (String, bool, String) = sqlx::query_as(
+        "SELECT label,builtin,kind FROM relation_types WHERE kb_id=$1 AND key='known_as'",
+    )
+    .bind(f.kb)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(
+        preserved_name,
+        ("known as".into(), true, "attribute".into())
+    );
     assert_eq!(put(adopt.clone(), legacy.clone(), &jwt).await, adopted);
+    let destination_rows: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM relation_types WHERE kb_id=$1 AND key='destination_address'",
+    )
+    .bind(f.kb)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(destination_rows, 1);
     legacy["existing"]["connector_id"] = json!(Uuid::now_v7());
     assert_eq!(put(adopt, legacy, &jwt).await.0, 409);
     let unchanged: String = sqlx::query_scalar("SELECT ingest_token FROM sources WHERE id=$1")
