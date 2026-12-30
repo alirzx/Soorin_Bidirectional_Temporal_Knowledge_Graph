@@ -1699,10 +1699,11 @@ async fn workspace_provisioning_authority() -> anyhow::Result<()> {
     let parsed: sqlx::postgres::PgConnectOptions = url.parse()?;
     assert_eq!(parsed.get_database(), Some("soorin_provision_qa"));
     let pool = sqlx::PgPool::connect(&url).await?;
+    utopia_store::db::migrate(&pool).await?;
     let f = setup_runtime(&pool).await?;
     let admin = std::env::var("UTOPIA_SOC_PROVISIONER_USER_ID")?.parse::<Uuid>()?;
-    sqlx::query("INSERT INTO users(id,org_id,email,display_name,password_hash) VALUES($1,$2,'test@synthetic.invalid','test','unused')")
-        .bind(admin).bind(f.org).execute(&pool).await?;
+    sqlx::query("INSERT INTO users(id,org_id,email,display_name,password_hash) VALUES($1,$2,$3,'test','unused')")
+        .bind(admin).bind(f.org).bind(format!("{admin}@synthetic.invalid")).execute(&pool).await?;
     sqlx::query("INSERT INTO memberships(user_id,workspace_id,role) VALUES($1,$2,'admin')")
         .bind(admin)
         .bind(f.ws)
@@ -1748,6 +1749,14 @@ async fn workspace_provisioning_authority() -> anyhow::Result<()> {
     .await;
     assert_eq!(second.0, 200);
     assert_ne!(second.1["kb_id"], kb);
+    let kb_id = kb.parse::<Uuid>()?;
+    let set_destination_label = |label: &'static str| {
+        sqlx::query("UPDATE relation_types SET label=$2 WHERE kb_id=$1 AND key='destination_address'")
+            .bind(kb_id).bind(label).execute(&pool)
+    };
+    set_destination_label("destinationAddress").await?;
+    assert_eq!(put(path.clone(), body.clone(), &jwt).await.1["code"], "kb_ontology_conflict");
+    set_destination_label("destination address").await?;
     let endpoint = format!("/api/v1/kbs/{kb}/soc/workspaces/{soc}/sources");
     let first = format!("{endpoint}/{}", Uuid::now_v7());
     let active = json!({"active":true});
@@ -1809,8 +1818,54 @@ async fn workspace_provisioning_authority() -> anyhow::Result<()> {
     let mut legacy = json!({"name":"existing","existing":{"kb_id":f.kb,"source_id":f.source,"tenant_id":"wrong","source_system":"splunk","source_instance":"splunk-e2e"}});
     assert_eq!(put(adopt.clone(), legacy.clone(), &jwt).await.0, 409);
     legacy["existing"]["tenant_id"] = json!("tenant-blue");
-    let adopted = put(adopt, legacy, &jwt).await;
+    for field in ["kb_id", "source_id"] {
+        let mut wrong = legacy.clone();
+        wrong["existing"][field] = json!(Uuid::now_v7());
+        assert!(matches!(put(adopt.clone(), wrong, &jwt).await.0, 403 | 404 | 409));
+    }
+    for row in crate::soc_alignment::vocabulary()["relation_types"].as_array().unwrap() {
+        if row["key"] == "destination_address" {
+            continue;
+        }
+        let label = row["label"].as_str().unwrap();
+        sqlx::query("UPDATE relation_types SET label=$3 WHERE kb_id=$1 AND key=$2")
+            .bind(f.kb).bind(row["key"].as_str().unwrap())
+            .bind(utopia_store::ontology::lower_camel(label)).execute(&pool).await?;
+    }
+    for (column, bad, good) in [
+        ("key", "unreviewed_address", "destination_address"),
+        ("label", "unreviewed label", "destination address"),
+    ] {
+        sqlx::query(&format!("UPDATE relation_types SET {column}=$2 WHERE kb_id=$1 AND key='destination_address'"))
+            .bind(f.kb).bind(bad).execute(&pool).await?;
+        let conflict = put(adopt.clone(), legacy.clone(), &jwt).await;
+        assert_eq!(conflict.0, 409);
+        assert_eq!(conflict.1["code"], "kb_ontology_conflict");
+        sqlx::query(&format!("UPDATE relation_types SET {column}=$2 WHERE kb_id=$1 AND {column}=$3"))
+            .bind(f.kb).bind(good).bind(bad).execute(&pool).await?;
+    }
+    let relation: Uuid = sqlx::query_scalar("SELECT id FROM relation_types WHERE kb_id=$1 AND key='destination_address'")
+        .bind(f.kb).fetch_one(&pool).await?;
+    for table in ["relation_type_domains", "relation_type_ranges"] {
+        let entity: Uuid = sqlx::query_scalar(&format!("DELETE FROM {table} WHERE relation_type_id=$1 AND entity_type_id=(SELECT min(entity_type_id::text)::uuid FROM {table} WHERE relation_type_id=$1) RETURNING entity_type_id"))
+            .bind(relation).fetch_one(&pool).await?;
+        assert_eq!(put(adopt.clone(), legacy.clone(), &jwt).await.1["code"], "kb_ontology_conflict");
+        sqlx::query(&format!("INSERT INTO {table}(relation_type_id,entity_type_id) VALUES($1,$2)"))
+            .bind(relation).bind(entity).execute(&pool).await?;
+    }
+    sqlx::query("UPDATE relation_types SET temporal='state' WHERE id=$1").bind(relation).execute(&pool).await?;
+    assert_eq!(put(adopt.clone(), legacy.clone(), &jwt).await.1["code"], "kb_ontology_conflict");
+    sqlx::query("UPDATE relation_types SET temporal='event' WHERE id=$1").bind(relation).execute(&pool).await?;
+    let adopted = put(adopt.clone(), legacy.clone(), &jwt).await;
     assert_eq!(adopted.0, 200);
     assert_eq!(adopted.1["kb_id"], json!(f.kb));
+    assert_eq!(put(adopt.clone(), legacy.clone(), &jwt).await, adopted);
+    legacy["existing"]["connector_id"] = json!(Uuid::now_v7());
+    assert_eq!(put(adopt, legacy, &jwt).await.0, 409);
+    let unchanged: String = sqlx::query_scalar("SELECT ingest_token FROM sources WHERE id=$1")
+        .bind(f.source).fetch_one(&pool).await?;
+    assert_eq!(unchanged, "synthetic-only-token");
+    assert_eq!(put(format!("/api/v1/workspaces/{}/soc/kbs/{}", f.ws, Uuid::now_v7()),
+        json!({"name":"Disabled fixture","active":false}), &jwt).await.0, 404);
     Ok(())
 }
