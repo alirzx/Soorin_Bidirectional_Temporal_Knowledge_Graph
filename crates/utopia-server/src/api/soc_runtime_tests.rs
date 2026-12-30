@@ -1833,18 +1833,23 @@ async fn workspace_provisioning_authority() -> anyhow::Result<()> {
             .bind(f.kb).bind(row["key"].as_str().unwrap())
             .bind(utopia_store::ontology::lower_camel(label)).execute(&pool).await?;
     }
-    for (column, bad, good) in [
-        ("key", "unreviewed_address", "destination_address"),
-        ("label", "unreviewed label", "destination address"),
-    ] {
-        sqlx::query(&format!("UPDATE relation_types SET {column}=$2 WHERE kb_id=$1 AND key='destination_address'"))
-            .bind(f.kb).bind(bad).execute(&pool).await?;
-        let conflict = put(adopt.clone(), legacy.clone(), &jwt).await;
-        assert_eq!(conflict.0, 409);
-        assert_eq!(conflict.1["code"], "kb_ontology_conflict");
-        sqlx::query(&format!("UPDATE relation_types SET {column}=$2 WHERE kb_id=$1 AND {column}=$3"))
-            .bind(f.kb).bind(good).bind(bad).execute(&pool).await?;
-    }
+    // New managed KBs must still reject a missing canonical relation.
+    sqlx::query("UPDATE relation_types SET key='unreviewed_address' WHERE kb_id=$1 AND key='destination_address'")
+        .bind(kb_id).execute(&pool).await?;
+    let conflict = put(path.clone(), body.clone(), &jwt).await;
+    assert_eq!(conflict.0, 409);
+    assert_eq!(conflict.1["code"], "kb_ontology_conflict");
+    sqlx::query("UPDATE relation_types SET key='destination_address' WHERE kb_id=$1 AND key='unreviewed_address'")
+        .bind(kb_id).execute(&pool).await?;
+
+    // Legacy adoption must reject an incompatible existing destination.
+    sqlx::query("UPDATE relation_types SET label='unreviewed label' WHERE kb_id=$1 AND key='destination_address'")
+        .bind(f.kb).execute(&pool).await?;
+    let conflict = put(adopt.clone(), legacy.clone(), &jwt).await;
+    assert_eq!(conflict.0, 409);
+    assert_eq!(conflict.1["code"], "kb_ontology_conflict");
+    sqlx::query("UPDATE relation_types SET label='destination address' WHERE kb_id=$1 AND key='destination_address'")
+        .bind(f.kb).execute(&pool).await?;
     let relation: Uuid = sqlx::query_scalar("SELECT id FROM relation_types WHERE kb_id=$1 AND key='destination_address'")
         .bind(f.kb).fetch_one(&pool).await?;
     for table in ["relation_type_domains", "relation_type_ranges"] {
