@@ -60,7 +60,11 @@ pub async fn workspace(
         .bind(soc).fetch_optional(&mut *tx).await?;
     let kb = if let Some((kb, owner)) = found {
         if req.existing.as_ref().is_some_and(|e| e.kb_id != kb) || owner != workspace {
-            return Err(AppError::Conflict("workspace ownership conflict".into()).into());
+            return Err(AppError::CodedConflict {
+                code: "workspace_ownership_conflict",
+                message: "workspace ownership conflict".into(),
+            }
+            .into());
         }
         utopia_store::access::require_kb(&state.pool, &user, kb, Role::Admin).await?;
         sqlx::query("UPDATE soorin_workspace_kbs SET active=$2 WHERE kb_id=$1")
@@ -84,9 +88,11 @@ pub async fn workspace(
         .fetch_one(&mut *tx)
         .await?;
         if !mapped || others || existing.source_system != "splunk" {
-            return Err(
-                AppError::Conflict("legacy authority requires reconciliation".into()).into(),
-            );
+            return Err(AppError::CodedConflict {
+                code: "legacy_authority_conflict",
+                message: "legacy authority requires reconciliation".into(),
+            }
+            .into());
         }
         sqlx::query("INSERT INTO soorin_workspace_kbs(soc_workspace,kb_id) VALUES($1,$2)")
             .bind(soc)
@@ -104,9 +110,11 @@ pub async fn workspace(
                 .fetch_one(&mut *tx)
                 .await?;
         if legacy {
-            return Err(
-                AppError::Conflict("legacy ownership requires reconciliation".into()).into(),
-            );
+            return Err(AppError::CodedConflict {
+                code: "legacy_ownership_conflict",
+                message: "legacy ownership requires reconciliation".into(),
+            }
+            .into());
         }
         let kb = Uuid::now_v7();
         sqlx::query("INSERT INTO knowledge_bases(id,workspace_id,name,kind,visibility,auto_extend_ontology) VALUES($1,$2,$3,'knowledge','restricted',false)")
@@ -128,17 +136,30 @@ pub async fn workspace(
     };
     if req.active != Some(false) {
         if let Some(e) = &req.existing {
-            let exact:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM soorin_source_authorities a JOIN soorin_kb_tenants t USING(kb_id) WHERE a.kb_id=$1 AND a.source_id=$2 AND a.connector_id IS NOT DISTINCT FROM $3 AND t.tenant_id=$4 AND a.source_system=$5 AND a.source_instance=$6)")
+            let exact:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM soorin_source_authorities a JOIN soorin_kb_tenants t USING(kb_id) WHERE a.kb_id=$1 AND a.source_id=$2 AND a.connector_id IS NOT DISTINCT FROM $3 AND t.tenant_id=$4 AND t.source_system=$5 AND t.source_instance=$6 AND a.source_system=$5 AND a.source_instance=$6)")
                 .bind(kb).bind(e.source_id).bind(e.connector_id).bind(&e.tenant_id).bind(&e.source_system).bind(&e.source_instance).fetch_one(&mut *tx).await?;
             if !exact {
-                return Err(AppError::Conflict("legacy authority mismatch".into()).into());
+                return Err(AppError::CodedConflict {
+                    code: "legacy_authority_conflict",
+                    message: "legacy authority mismatch".into(),
+                }
+                .into());
             }
         }
         let restricted:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM knowledge_bases WHERE id=$1 AND visibility='restricted' AND kind='knowledge')")
             .bind(kb).fetch_one(&mut *tx).await?;
-        if !restricted || !ontology_ready(&mut tx, kb).await? {
+        if !restricted {
+            return Err(AppError::CodedConflict {
+                code: "kb_visibility_conflict",
+                message: "KB visibility or kind requires review".into(),
+            }.into());
+        }
+        if !ontology_ready(&mut tx, kb, req.existing.is_some()).await? {
             return Err(
-                AppError::Conflict("KB visibility or ontology requires review".into()).into(),
+                AppError::CodedConflict {
+                    code: "kb_ontology_conflict",
+                    message: "KB ontology requires review".into(),
+                }.into(),
             );
         }
         sqlx::query("UPDATE knowledge_bases SET name=$2,updated_at=now() WHERE id=$1 AND name<>$2")
@@ -294,7 +315,19 @@ pub async fn source(
 async fn ontology_ready(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     kb: Uuid,
+    legacy: bool,
 ) -> ApiResult<bool> {
+    let mut vocabulary = crate::soc_alignment::vocabulary().clone();
+    if legacy {
+        for relation in vocabulary["relation_types"].as_array_mut().expect("reviewed relations") {
+            // The directional extension was introduced after the legacy importer.
+            if relation["key"] == "destination_address" {
+                continue;
+            }
+            let label = relation["label"].as_str().expect("reviewed label");
+            relation["legacy_label"] = json!(utopia_store::ontology::lower_camel(label));
+        }
+    }
     let ready:bool=sqlx::query_scalar(r#"
       SELECT NOT EXISTS (
         SELECT FROM jsonb_array_elements($2::jsonb->'entity_types') e
@@ -303,14 +336,15 @@ async fn ontology_ready(
       ) AND NOT EXISTS (
         SELECT FROM jsonb_array_elements($2::jsonb->'relation_types') r
         WHERE NOT EXISTS (SELECT FROM relation_types t WHERE t.kb_id=$1
-          AND t.key=r->>'key' AND t.label=r->>'label' AND t.temporal=r->>'temporal'
+          AND t.key=r->>'key' AND (t.label=r->>'label' OR t.label=r->>'legacy_label')
+          AND t.temporal=r->>'temporal'
           AND (SELECT array_agg(e.key::text ORDER BY e.key) FROM relation_type_domains d
                JOIN entity_types e ON e.id=d.entity_type_id AND e.kb_id=$1 WHERE d.relation_type_id=t.id)
               IS NOT DISTINCT FROM (SELECT array_agg(k ORDER BY k) FROM jsonb_array_elements_text(r->'domains') k)
           AND (SELECT array_agg(e.key::text ORDER BY e.key) FROM relation_type_ranges d
                JOIN entity_types e ON e.id=d.entity_type_id AND e.kb_id=$1 WHERE d.relation_type_id=t.id)
               IS NOT DISTINCT FROM (SELECT array_agg(k ORDER BY k) FROM jsonb_array_elements_text(r->'ranges') k))
-      )"#).bind(kb).bind(crate::soc_alignment::vocabulary()).fetch_one(&mut **tx).await?;
+      )"#).bind(kb).bind(vocabulary).fetch_one(&mut **tx).await?;
     Ok(ready)
 }
 
